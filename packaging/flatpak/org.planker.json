@@ -1,0 +1,79 @@
+{
+  "app-id": "org.planker",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "47",
+  "sdk": "org.gnome.Sdk",
+  "sdk-extensions": [
+    "org.freedesktop.Sdk.Extension.rust-stable"
+  ],
+  "command": "planker",
+  "finish-args": [
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--share=ipc",
+    "--device=dri",
+    "--filesystem=~/.local/share/Trash",
+    "--talk-name=org.kde.StatusNotifierItem",
+    "--talk-name=org.kde.StatusNotifierWatcher",
+    "--talk-name=org.gtk.vfs.*"
+  ],
+  "cleanup": [
+    "/include",
+    "/lib/pkgconfig",
+    "/share/pkgconfig",
+    "*.la",
+    "/share/gtk-doc"
+  ],
+  "modules": [
+    {
+      "name": "libgtk4-layer-shell",
+      "buildsystem": "meson",
+      "config-opts": [
+        "-Ddefault_library=shared",
+        "-Ddocs=false",
+        "-Dexamples=false",
+        "-Dtests=false"
+      ],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://github.com/wmww/gtk4-layer-shell/archive/refs/tags/v1.0.4.tar.gz",
+          "sha256": "7fe327dc3740e4b6f5edfd855e23f84b1ac1ec6854b731047b95df7feb46498b"
+        }
+      ]
+    },
+    {
+      "name": "planker",
+      "buildsystem": "simple",
+      "build-options": {
+        "append-path": "/usr/lib/sdk/rust-stable/bin",
+        "env": {
+          "CARGO_HOME": "/run/build/planker/cargo-home",
+          "RUST_BACKTRACE": "1"
+        },
+        "build-args": [
+          "--share=network"
+        ]
+      },
+      "build-commands": [
+        "cargo --offline build --release --manifest-path Cargo.toml",
+        "install -Dm755 target/release/planker /app/bin/planker",
+        "install -Dm644 packaging/planker.desktop /app/share/applications/planker.desktop",
+        "install -Dm644 packaging/org.planker.metainfo.xml /app/share/metainfo/org.planker.metainfo.xml",
+        "install -Dm644 packaging/icons/hicolor/scalable/apps/planker.svg /app/share/icons/hicolor/scalable/apps/planker.svg"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "../..",
+          "skip": [
+            "target",
+            "dist",
+            "packaging/flatpak/build"
+          ]
+        },
+        "generated-sources.json"
+      ]
+    }
+  ]
+}

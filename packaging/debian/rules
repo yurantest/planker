@@ -1,0 +1,31 @@
+#!/usr/bin/make -f
+# dh-cargo: сборка Rust через debhelper. Бинарник — crates/planker (bin "planker").
+# dh-cargo автоматически определяет цели из Cargo.toml.
+
+%:
+	dh $@ --buildsystem cargo
+
+# Явно указываем, какой crate собирать (planker — workspace с несколькими
+# crate'ами; dh-cargo по умолчанию соберёт root-пакет, но workspace может
+# запутаться, поэтому фиксируем пакет через переменную окружения).
+export CARGO_BUILD_TARGET_DIR = target
+
+override_dh_auto_build:
+	CARGO_HOME=$(CURDIR)/debian/cargo-home \
+	dh_auto_build -- --package planker --release
+
+override_dh_auto_install:
+	dh_auto_install -- --package planker --release
+	install -Dm755 target/release/planker \
+		debian/planker/usr/bin/planker
+	install -Dm644 packaging/planker.desktop \
+		debian/planker/usr/share/applications/planker.desktop
+	install -Dm644 packaging/org.planker.metainfo.xml \
+		debian/planker/usr/share/metainfo/org.planker.metainfo.xml
+	install -Dm644 packaging/icons/hicolor/scalable/apps/planker.svg \
+		debian/planker/usr/share/icons/hicolor/scalable/apps/planker.svg
+
+# Тесты dock-core требуют только std (без GTK), запускаем их без отображения.
+override_dh_auto_test:
+	CARGO_HOME=$(CURDIR)/debian/cargo-home \
+	dh_auto_test -- --package dock-core

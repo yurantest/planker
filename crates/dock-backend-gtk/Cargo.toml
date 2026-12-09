@@ -1,0 +1,15 @@
+[package]
+name = "dock-backend-gtk"
+version = "0.6.2"
+edition = "2021"
+
+[features]
+# Автоматическое создание папок при drag-and-drop. По умолчанию выключено.
+default = []
+folder-creation = []
+
+[dependencies]
+dock-core = { path = "../dock-core" }
+gtk4 = "0.9"
+gtk4-layer-shell = "0.4"
+image = "0.25"

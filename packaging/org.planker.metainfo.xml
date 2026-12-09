@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.planker</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Planker</name>
+  <summary>Lightweight dock for GTK4 / Wayland / X11</summary>
+  <summary xml:lang="ru">Лёгкий док для GTK4 / Wayland / X11</summary>
+  <description>
+    <p>
+      Planker is a Plank-inspired dock written in Rust with a GTK4 backend.
+      It runs on Wayland (via the gtk4-layer-shell protocol) and X11, and
+      shows pinned and running applications with magnification, launch
+      indicators, drag-and-drop reordering, folders, and docklets (Trash,
+      Battery).
+    </p>
+    <p xml:lang="ru">
+      Planker — док в стиле Plank на Rust с GTK4-бэкендом. Работает на
+      Wayland (через протокол gtk4-layer-shell) и X11, показывает
+      закреплённые и запущенные приложения с увеличением, индикаторами
+      запуска, drag-and-drop, папками и docklet'ами (Корзина, Батарея).
+    </p>
+  </description>
+  <launchable type="desktop-id">planker.desktop</launchable>
+  <url type="homepage">https://github.com/planker/planker</url>
+  <provides>
+    <binary>planker</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <releases>
+    <release version="0.8.0" date="2026-12-08">
+      <description>
+        <p>Trash icon cross-fade animation (empty ↔ full), tray-app running
+        toggle, docklets (Trash/Battery), settings window, auto-hide fix.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

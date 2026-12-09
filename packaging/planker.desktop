@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Planker
+GenericName=Dock
+Comment=Lightweight dock for GTK4 / Wayland / X11
+Comment[ru]=Лёгкий док для GTK4 / Wayland / X11
+Exec=planker
+Icon=planker
+Terminal=false
+Categories=Utility;DesktopUtility;GTK;
+Keywords=dock;panel;launcher;taskbar;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+NoDisplay=false

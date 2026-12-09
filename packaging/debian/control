@@ -1,0 +1,30 @@
+Source: planker
+Section: x11
+Priority: optional
+Maintainer: Planker Maintainers <maintainers@planker.example>
+Build-Depends: debhelper-compat (= 13),
+ dh-cargo,
+ cargo,
+ pkg-config,
+ libgtk-4-dev (>= 4.16),
+ libgtk4-layer-shell-dev (>= 1.0)
+Standards-Version: 4.7.0
+Vcs-Browser: https://github.com/planker/planker
+Vcs-Git: https://github.com/planker/planker.git
+Homepage: https://github.com/planker/planker
+Rules-Requires-Root: no
+
+Package: planker
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends},
+ libgtk-4-1 (>= 4.16),
+ libgtk4-layer-shell0 (>= 1.0)
+Recommends: wmctrl
+Suggests: kdotool, hyprctl | swaymsg
+Description: Lightweight dock for GTK4 / Wayland / X11
+ Planker is a Plank-inspired dock written in Rust with a GTK4 backend.
+ It runs on Wayland (via the gtk4-layer-shell protocol) and X11, and shows
+ pinned and running applications with magnification, launch indicators,
+ drag-and-drop reordering, folders, and docklets (Trash, Battery).
+ .
+ This package contains the planker binary, desktop file, and icon.

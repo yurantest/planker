@@ -1,0 +1,19 @@
+[package]
+name = "planker"
+version = "0.8.0"
+edition = "2021"
+
+[[bin]]
+name = "planker"
+path = "src/main.rs"
+
+[features]
+# Экспериментальные папки дока включаются только явно:
+# cargo build -p planker --features folder-creation
+default = []
+folder-creation = ["dock-backend-gtk/folder-creation"]
+
+[dependencies]
+dock-core = { path = "../dock-core" }
+dock-backend-gtk = { path = "../dock-backend-gtk" }
+dock-backend-qt = { path = "../dock-backend-qt" }

@@ -1,0 +1,8 @@
+planker (0.8.0-1) unstable; urgency=medium
+
+  * Initial Debian packaging.
+  * Trash icon cross-fade animation (empty <-> full).
+  * Tray-app running toggle, docklets (Trash/Battery), settings window.
+  * Autohide fix and Wine launch indicator fix.
+
+ -- Planker Maintainers <maintainers@planker.example>  Mon, 08 Dec 2026 00:00:00 +0000

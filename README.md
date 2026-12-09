@@ -40,14 +40,13 @@
   (`skip_taskbar`/`skip_pager`), всегда видимое; позиционирование определяется
   оконным менеджером. Авто-скрытие на X11 не работает (нужен layer-shell).
 
-## Экспериментальные папки дока
+## Скриншоты
+<img width="1355" height="157" alt="image" src="https://github.com/user-attachments/assets/213797c9-dc16-477c-ba47-ba873a4edf70" />
+<img width="221" height="397" alt="image" src="https://github.com/user-attachments/assets/5f5c77e9-6f19-46ce-8963-bac90e36a23d" />
+<img width="468" height="581" alt="image" src="https://github.com/user-attachments/assets/b58a075d-e78a-42bf-ae3c-3e0e7f6be5cf" />
+<img width="464" height="588" alt="image" src="https://github.com/user-attachments/assets/69c79b01-6403-4ea4-be7c-05959f5c0b62" />
 
-Автоматическое создание и наполнение папок перетаскиванием отключено в обычной сборке.
-Сами структуры папок и их отображение оставлены в коде для совместимости с уже
-сохранённой конфигурацией. Чтобы временно включить экспериментальное поведение:
 
-```bash
-cargo build --release -p planker --features folder-creation
-```
 
-Обычная сборка (`./build.sh`) не включает эту функцию.
+
+

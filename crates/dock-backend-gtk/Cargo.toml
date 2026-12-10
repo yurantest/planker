@@ -4,12 +4,15 @@ version = "0.6.2"
 edition = "2021"
 
 [features]
-# Автоматическое создание папок при drag-and-drop. По умолчанию выключено.
-default = []
+# Включаем X11-поддержку по умолчанию для единого бинарника Wayland + X11.
+default = ["x11"]
 folder-creation = []
+x11 = ["dep:gdk4-x11", "dep:x11rb"]
 
 [dependencies]
 dock-core = { path = "../dock-core" }
 gtk4 = "0.9"
 gtk4-layer-shell = "0.4"
 image = "0.25"
+gdk4-x11 = { version = "0.9", optional = true }
+x11rb = { version = "0.13", optional = true, features = ["randr", "shape"] }

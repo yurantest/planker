@@ -2,9 +2,8 @@ use dock_core::animation::{compute_frame, DockFrame};
 use dock_core::config::DockConfig;
 use dock_core::desktop::{close_application, desktop_actions_from_file, dock_item_from_dropped_path, discover_unpinned_running, find_desktop_file_for_item, launch_command, launch_new_instance, refresh_running_flags, smart_launch};
 use dock_core::docklets;
-use dock_core::environment::restart_process;
 use dock_core::theme::{discover_themes, load_dock_theme, resolve_theme_file, PlankTheme};
-use dock_core::{BackendKind, DockItem, DockPosition, FolderViewMode, HideMode, IndicatorStyle};
+use dock_core::{DockItem, DockPosition, FolderViewMode, HideMode, IndicatorStyle};
 use dock_core::{set_lang, tr, trf, Lang, TextKey};
 use gtk4::cairo;
 use gtk4::gdk;
@@ -14,9 +13,11 @@ use gtk4::prelude::*;
 use gtk4::{
     Adjustment, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton,
     ComboBoxText, CssProvider, DrawingArea, DropTarget, EventControllerMotion, GestureClick,
-    GestureDrag, Grid, Image, Label, Orientation, Popover, Scale, Stack, StackSwitcher,
+    GestureDrag, Grid, Label, Orientation, Popover, Scale, Stack, StackSwitcher,
     TextDirection, Window,
 };
+mod x11;
+
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -109,7 +110,14 @@ struct DockState {
     /// уводит док под окна и popover «висит» над приложениями.
     folder_popover: Option<Popover>,
     tick_armed: bool,
+    /// Сессия Wayland (`WAYLAND_DISPLAY` / `XDG_SESSION_TYPE=wayland`).
+    /// Не путать с layer-shell: на чистом Wayland без протокола Smart Overlay
+    /// недоступен, но это всё ещё не X11.
     is_wayland: bool,
+    /// Реально доступен wlr-layer-shell (gtk4_layer_shell::is_supported).
+    /// Только при true: Layer Bottom/Top, edge-trigger, Smart Overlay / Autohide.
+    /// При false — режим безрамочного окна (X11 или Wayland без layer-shell).
+    layer_shell_ok: bool,
     /// Активное подпрыгивание иконки при запуске: (id элемента, момент старта).
     launch_bounce: Option<(String, Instant)>,
     /// Индекс, перед которым нужно показать «щель» при внешнем дропе.
@@ -131,6 +139,14 @@ struct DockState {
     /// Активная анимация иконки корзины (пустая ↔ заполненная). from/to —
     /// имена GTK-иконок, start — момент начала, duration_ms — длительность.
     trash_anim: Option<TrashAnim>,
+    #[cfg(feature = "x11")]
+    x11_ctx: Option<x11::imp::X11DockContext>,
+    #[cfg(feature = "x11")]
+    x11_hide_delay_src: Option<glib::SourceId>,
+    #[cfg(feature = "x11")]
+    x11_anim_src: Option<glib::SourceId>,
+    #[cfg(feature = "x11")]
+    x11_poll_src: Option<glib::SourceId>,
 }
 
 pub struct GtkDockBackend;
@@ -162,6 +178,7 @@ impl GtkDockBackend {
             folder_popover: None,
             tick_armed: false,
             is_wayland: false,
+            layer_shell_ok: false,
             launch_bounce: None,
             preview_insert_at: None,
             removing: None,
@@ -173,6 +190,14 @@ impl GtkDockBackend {
             scan_rx,
             trash_full: docklets::trash_has_items(),
             trash_anim: None,
+            #[cfg(feature = "x11")]
+            x11_ctx: None,
+            #[cfg(feature = "x11")]
+            x11_hide_delay_src: None,
+            #[cfg(feature = "x11")]
+            x11_anim_src: None,
+            #[cfg(feature = "x11")]
+            x11_poll_src: None,
         }));
 
         let state_activate = state.clone();
@@ -302,16 +327,29 @@ fn ensure_tick(
             st.smooth_pointer_along = None;
             needs_redraw = true;
         }
+        if st.hovered {
+            st.last_pointer_motion = Instant::now();
+            if st.config.hide_mode == HideMode::SmartOverlay && !st.raised_over_windows {
+                st.raised_over_windows = true;
+                apply_layer_state(&dock_win_tick, &trig_win_tick, &st);
+            }
+            keep_tick = true;
+        }
 
-        if st.config.hide_mode == HideMode::SmartOverlay
-            && !st.hovered
-            && !st.menu_open
-            && st.active_drag.is_none()
-            && st.settings_window.is_none()
-            && st.raised_over_windows
-        {
-            st.raised_over_windows = false;
-            apply_layer_state(&dock_win_tick, &trig_win_tick, &st);
+        if st.config.hide_mode == HideMode::SmartOverlay && st.raised_over_windows {
+            if st.hovered {
+                keep_tick = true;
+            } else if !st.menu_open
+                && st.active_drag.is_none()
+
+            {
+                if st.last_pointer_motion.elapsed().as_millis() >= 500 {
+                    st.raised_over_windows = false;
+                    apply_layer_state(&dock_win_tick, &trig_win_tick, &st);
+                } else {
+                    keep_tick = true;
+                }
+            }
         }
 
         let target_hide = if st.config.hide_mode == HideMode::Autohide
@@ -327,7 +365,8 @@ fn ensure_tick(
         if hide_diff.abs() > 0.003 {
             let alpha_hide = 1.0 - (-dt * 18.0).exp();
             st.hidden_offset += hide_diff * alpha_hide;
-            if st.is_wayland {
+            // Сдвиг margin через layer-shell — только на Wayland+layer-shell.
+            if st.layer_shell_ok {
                 let hide_px =
                     -(st.hidden_offset * (st.config.icon_size + st.theme.padding + 6.0)) as i32;
                 let edge = position_to_edge(st.config.position);
@@ -488,22 +527,363 @@ fn ensure_tick(
     });
 }
 
-/// Авторитетная проверка: layer-shell работает только на Wayland с протоколом
-/// wlr-layer-shell. `is_supported()` может сделать Wayland-roundtrip при первом
-/// вызове, поэтому зовём один раз в build_ui. На X11 (или без протокола)
-/// возвращает false — тогда док работает как безрамочное окно.
-fn display_is_wayland() -> bool {
+/// Сессия Wayland по переменным окружения (не зависит от layer-shell).
+fn session_is_wayland() -> bool {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return true;
+    }
+    matches!(
+        std::env::var("XDG_SESSION_TYPE")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "wayland"
+    )
+}
+
+/// Доступен ли протокол wlr-layer-shell у текущего compositor'а.
+/// Вызывать один раз после создания Display: is_supported() может делать roundtrip.
+fn layer_shell_is_available() -> bool {
     gtk4_layer_shell::is_supported()
 }
 
-fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
-    let provider = CssProvider::new();
-    apply_css(
-        &provider,
-        "window.dock-window { background-color: transparent; background-image: none; }
-         popover.dock-menu > contents { padding: 4px; min-width: 168px; }
-         popover.dock-menu button { padding: 5px 10px; min-height: 26px; }",
+fn env_or(key: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| "(не задано)".into())
+}
+
+/// Полный дамп окружения: stderr + ~/.config/planker/debug.log
+/// Нужен, чтобы понять, почему Smart Overlay / GTK-тема ведут себя не так
+/// после смены DE (XFCE → Plasma и т.п.).
+fn log_runtime_diagnostics(is_wayland: bool, layer_shell_ok: bool) {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("=== planker diagnostics {} ===", chrono_like_timestamp()));
+    lines.push(format!("is_wayland (env)     = {is_wayland}"));
+    lines.push(format!("layer_shell_ok       = {layer_shell_ok}"));
+    lines.push(format!("XDG_SESSION_TYPE     = {}", env_or("XDG_SESSION_TYPE")));
+    lines.push(format!("WAYLAND_DISPLAY      = {}", env_or("WAYLAND_DISPLAY")));
+    lines.push(format!("DISPLAY              = {}", env_or("DISPLAY")));
+    lines.push(format!("GDK_BACKEND          = {}", env_or("GDK_BACKEND")));
+    lines.push(format!("GTK_THEME            = {}", env_or("GTK_THEME")));
+    lines.push(format!("XDG_CURRENT_DESKTOP  = {}", env_or("XDG_CURRENT_DESKTOP")));
+    lines.push(format!("KDE_FULL_SESSION     = {}", env_or("KDE_FULL_SESSION")));
+    lines.push(format!("DESKTOP_SESSION      = {}", env_or("DESKTOP_SESSION")));
+    lines.push(format!("XDG_SESSION_DESKTOP  = {}", env_or("XDG_SESSION_DESKTOP")));
+    lines.push(format!("QT_QPA_PLATFORM      = {}", env_or("QT_QPA_PLATFORM")));
+    lines.push(format!("XDG_DATA_DIRS        = {}", env_or("XDG_DATA_DIRS")));
+    lines.push(format!("HOME                 = {}", env_or("HOME")));
+
+    if let Some(settings) = gtk4::Settings::default() {
+        lines.push(format!(
+            "gtk_theme_name       = {:?}",
+            settings.gtk_theme_name().unwrap_or_else(|| glib::GString::from("?"))
+        ));
+        lines.push(format!(
+            "gtk_icon_theme_name  = {:?}",
+            settings.gtk_icon_theme_name().unwrap_or_else(|| glib::GString::from("?"))
+        ));
+        lines.push(format!(
+            "gtk_application_prefer_dark_theme = {}",
+            settings.is_gtk_application_prefer_dark_theme()
+        ));
+    } else {
+        lines.push("gtk4::Settings::default() = None".into());
+    }
+
+    // Подсказка по интерпретации
+    lines.push("--- interpret ---".into());
+    if !is_wayland {
+        lines.push(
+            "Вывод: сессия не Wayland → Smart Overlay невозможен (нет layer-shell на X11)."
+                .into(),
+        );
+    } else if !layer_shell_ok {
+        lines.push(
+            "Вывод: Wayland есть, но wlr-layer-shell недоступен → Smart Overlay выключен. \
+             На KWin проверьте, что приложение в нативном Wayland (не XWayland) \
+             и что gtk4-layer-shell собран против того же GTK."
+                .into(),
+        );
+    } else {
+        lines.push(
+            "Вывод: Wayland+layer-shell OK → Smart Overlay должен работать. \
+             Если панель не всплывает — смотрите события trigger (enter на край экрана)."
+                .into(),
+        );
+    }
+    lines.push(
+        "Тема окна настроек = GTK-тема из gsettings/GTK_THEME/портала, НЕ тема Plasma Qt (Breeze для Dolphin)."
+            .into(),
     );
+    lines.push(
+        "Если gtk_theme_name=Adwaita при желаемом Breeze: установите breeze-gtk / gtk4 тему Breeze \
+         и/или задайте GTK_THEME=Breeze в ~/.config/plasma-workspace/env/ ."
+            .into(),
+    );
+
+    let text = lines.join("\n");
+    for line in text.lines() {
+        eprintln!("planker: {line}");
+    }
+
+    // Пишем и в файл — удобно прислать без копирования из терминала.
+    if let Some(home) = std::env::var_os("HOME") {
+        let dir = std::path::PathBuf::from(home).join(".config/planker");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("debug.log");
+        match std::fs::write(&path, format!("{text}\n")) {
+            Ok(()) => eprintln!("planker: диагностика записана → {}", path.display()),
+            Err(e) => eprintln!("planker: не удалось записать debug.log: {e}"),
+        }
+    }
+}
+
+fn chrono_like_timestamp() -> String {
+    // Без зависимости chrono: локальное время через system time не идеально,
+    // но для лога достаточно UNIX epoch seconds.
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => format!("unix={}", d.as_secs()),
+        Err(_) => "unix=?".into(),
+    }
+}
+
+/// CSS дока и «призрачного» trigger.
+/// Важно: полностью transparent surface на Wayland часто получает *пустой*
+/// input-region → trigger не ловит курсор поверх чужих окон. У trigger
+/// оставляем почти невидимый, но ненулевой alpha (input hit-test проходит).
+fn debug_log(enabled: bool, msg: &str) {
+    if !enabled {
+        return;
+    }
+    eprintln!("planker: {msg}");
+}
+
+fn dock_window_css() -> &'static str {
+    "window.dock-window,
+     window.dock-window > box,
+     window.dock-window decoration,
+     window.dock-window decoration-overlay {
+         background-color: transparent;
+         background-image: none;
+         border: none;
+         border-width: 0;
+         outline: none;
+         outline-width: 0;
+         box-shadow: none;
+     }
+     window.planker-trigger {
+         /* α≈1/255 — глаз не видит, hit-test на KWin/GTK есть */
+         background-color: rgba(0, 0, 0, 0.004);
+         background-image: none;
+         border: none;
+         outline: none;
+         box-shadow: none;
+     }
+     popover.dock-menu > contents { padding: 4px; min-width: 168px; }
+     popover.dock-menu button { padding: 5px 10px; min-height: 26px; }"
+}
+
+/// После map выставляем input-region на весь surface trigger'а.
+/// На Wayland/KWin до первого zwlr_layer_surface.configure surface может иметь 1x1;
+/// если surface уже растянут на 1920x14 (или по умолчанию известен размер экрана),
+/// не фиксируем 1x1 до получения реального configure.
+fn ensure_trigger_input_region(trigger_window: &ApplicationWindow) {
+    let Some(surface) = trigger_window.surface() else {
+        return;
+    };
+    let sw = surface.width();
+    let sh = surface.height();
+    if sw <= 1 && sh <= 1 {
+        return;
+    }
+    let w = sw.max(1);
+    let h = sh.max(1);
+    let rect = gtk4::cairo::RectangleInt::new(0, 0, w, h);
+    let region = gtk4::cairo::Region::create_rectangle(&rect);
+    surface.set_input_region(&region);
+    let _ = (w, h);
+}
+
+/// Wayland + layer-shell: якоря, namespace, exclusive-zone=0.
+fn setup_wayland_layer_shell(win: &ApplicationWindow, namespace: &str, pos: DockPosition) {
+    win.init_layer_shell();
+    win.set_namespace(namespace);
+    win.set_exclusive_zone(0);
+    configure_anchors_for_position(win, pos);
+}
+
+/// X11 / без layer-shell: безрамочное окно без taskbar-декораций на уровне GTK.
+/// Позиционирование к краю — после present() через position_x11_dock.
+fn setup_x11_frameless(win: &ApplicationWindow) {
+    win.set_decorated(false);
+    win.set_resizable(false);
+    // Не уводим в layer-shell API — его здесь нет.
+    let _ = win;
+}
+
+/// Поставить безрамочный док нужного размера (только X11 / no layer-shell).
+/// Полный move к краю экрана на GTK4 без x11-crate ограничен: задаём size request
+/// и default size; WM/композитор размещает undecorated-окно самостоятельно.
+/// Координатный move можно добавить позже через gdkx11, не смешивая с Wayland path.
+fn position_x11_dock(dock_window: &ApplicationWindow, st: &DockState) {
+    if st.layer_shell_ok {
+        return;
+    }
+    let cfg = effective_config(st);
+    let frame = compute_frame(&cfg, &st.theme, None, 0.0, None);
+    let len = (frame.dock_length + (SIDE_MARGIN + ZOOM_LENGTH_PAD) * 2.0).ceil() as i32;
+    let thick = compute_total_thickness(st).ceil() as i32;
+
+    let (w, h) = if st.config.position.is_vertical() {
+        (thick, len)
+    } else {
+        (len, thick)
+    };
+    dock_window.set_default_size(w, h);
+    dock_window.set_size_request(w, h);
+}
+
+
+fn detect_active_de() -> String {
+    for var in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"] {
+        if let Ok(val) = std::env::var(var) {
+            let low = val.to_ascii_lowercase();
+            if !low.trim().is_empty() {
+                if low.contains("xfce") {
+                    return "xfce".to_string();
+                }
+                if low.contains("kde") || low.contains("plasma") {
+                    return "kde".to_string();
+                }
+                return low;
+            }
+        }
+    }
+    "default".to_string()
+}
+
+fn read_gtk_ini_settings(ini_path: &std::path::Path) -> (Option<String>, Option<bool>, Option<String>) {
+    let mut found_theme: Option<String> = None;
+    let mut found_dark: Option<bool> = None;
+    let mut found_icon: Option<String> = None;
+    let Ok(content) = std::fs::read_to_string(ini_path) else {
+        return (None, None, None);
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "gtk-theme-name" if !val.is_empty() => {
+                    found_theme = Some(val.to_string());
+                }
+                "gtk-application-prefer-dark-theme" => {
+                    found_dark = Some(matches!(val.to_ascii_lowercase().as_str(), "1" | "true"));
+                }
+                "gtk-icon-theme-name" if !val.is_empty() => {
+                    found_icon = Some(val.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    (found_theme, found_dark, found_icon)
+}
+
+fn sync_gtk_theme_from_user_settings() {
+    if std::env::var_os("GTK_THEME").is_some() {
+        return;
+    }
+    let Some(settings) = gtk4::Settings::default() else {
+        return;
+    };
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+        });
+    let Some(cfg_dir) = config_dir else {
+        return;
+    };
+    let de = detect_active_de();
+    let per_de_ini = cfg_dir.join("planker").join(format!("gtk-{de}.ini"));
+    let (mut found_theme, mut found_dark, mut found_icon) = if per_de_ini.is_file() {
+        read_gtk_ini_settings(&per_de_ini)
+    } else {
+        (None, None, None)
+    };
+
+    if found_theme.is_none() {
+        for rel in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+            let ini_path = cfg_dir.join(rel);
+            let (t, d, ic) = read_gtk_ini_settings(&ini_path);
+            if t.is_some() {
+                found_theme = t;
+                found_dark = d.or(found_dark);
+                found_icon = ic.or(found_icon);
+                break;
+            }
+        }
+    }
+
+    if let Some(t) = found_theme {
+        settings.set_gtk_theme_name(Some(&t));
+        if let Some(d) = found_dark {
+            settings.set_gtk_application_prefer_dark_theme(d);
+        }
+        if let Some(ref ic) = found_icon {
+            settings.set_gtk_icon_theme_name(Some(ic));
+        }
+        let _ = std::fs::create_dir_all(cfg_dir.join("planker"));
+        let mut out = String::from("[Settings]\n");
+        out.push_str(&format!("gtk-theme-name={t}\n"));
+        if let Some(d) = found_dark {
+            out.push_str(&format!("gtk-application-prefer-dark-theme={}\n", if d { 1 } else { 0 }));
+        }
+        if let Some(ref ic) = found_icon {
+            out.push_str(&format!("gtk-icon-theme-name={ic}\n"));
+        }
+        let _ = std::fs::write(&per_de_ini, out);
+    }
+}
+
+
+fn ensure_bundled_app_icon() {
+    const PLANKER_SVG: &[u8] = include_bytes!("../../../packaging/icons/hicolor/scalable/apps/planker.svg");
+    let data_dir = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        });
+    let Some(base_dir) = data_dir else {
+        return;
+    };
+    let icons_root = base_dir.join("icons");
+    let icon_file = icons_root.join("hicolor/scalable/apps/planker.svg");
+    if let Some(parent) = icon_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let need_write = std::fs::read(&icon_file)
+        .map(|existing| existing != PLANKER_SVG)
+        .unwrap_or(true);
+    if need_write {
+        let _ = std::fs::write(&icon_file, PLANKER_SVG);
+    }
+    if let Some(display) = gdk::Display::default() {
+        let theme = gtk4::IconTheme::for_display(&display);
+        theme.add_search_path(&icons_root);
+    }
+}
+
+fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
+    ensure_bundled_app_icon();
+    gtk4::Window::set_default_icon_name("planker");
+    sync_gtk_theme_from_user_settings();
+    let provider = CssProvider::new();
+    apply_css(&provider, dock_window_css());
 
     if let Some(display) = gdk::Display::default() {
         gtk4::style_context_add_provider_for_display(
@@ -513,48 +893,64 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
         );
     }
 
-    let is_wayland = display_is_wayland();
-    state.borrow_mut().is_wayland = is_wayland;
-    if !is_wayland {
-        eprintln!("planker: Wayland не обнаружен — режим X11 (безрамочное окно, без layer-shell).");
+    // --- Жёсткая изоляция путей -------------------------------------------------
+    // 1) is_wayland  — тип сессии (env)
+    // 2) layer_shell_ok — реальная поддержка протокола
+    // Smart Overlay / Autohide / trigger живут ТОЛЬКО при layer_shell_ok.
+    // Всё остальное (тема, иконки, отрисовка) общее и не зависит от этих флагов.
+    let is_wayland = session_is_wayland();
+    let layer_shell_ok = layer_shell_is_available();
+    {
+        let mut st = state.borrow_mut();
+        st.is_wayland = is_wayland;
+        st.layer_shell_ok = layer_shell_ok;
+    }
+    let debug_logs_init = state.borrow().config.debug_logs;
+    if debug_logs_init {
+        log_runtime_diagnostics(is_wayland, layer_shell_ok);
     }
 
     let dock_window = ApplicationWindow::builder()
         .application(app)
         .title("planker")
+        .icon_name("planker")
         .decorated(false)
         .build();
     dock_window.add_css_class("dock-window");
 
-    if is_wayland {
-        dock_window.init_layer_shell();
-        dock_window.set_namespace("planker");
-        dock_window.set_exclusive_zone(0);
-        configure_anchors_for_position(&dock_window, state.borrow().config.position);
+    let pos = state.borrow().config.position;
+    if layer_shell_ok {
+        // --- Wayland path: layer-shell surface ---
+        setup_wayland_layer_shell(&dock_window, "planker", pos);
     } else {
-        // X11: layer-shell недоступен — безрамочное окно (decorated уже false).
-        // GTK4 не предоставляет set_skip_taskbar_hint/set_skip_pager_hint
-        // (убраны из публичного API); док может отображаться в taskbar WM'а.
+        // --- X11 / no-layer-shell path ---
+        setup_x11_frameless(&dock_window);
     }
 
     let trigger_window = ApplicationWindow::builder()
         .application(app)
         .title("planker-edge-trigger")
+        .icon_name("planker")
         .decorated(false)
         .build();
-    trigger_window.add_css_class("dock-window");
-    if is_wayland {
+    // Отдельный класс: почти невидимый, но с input hit-test (см. dock_window_css).
+    trigger_window.add_css_class("planker-trigger");
+    if layer_shell_ok {
+        // «Призрачный» док: всегда Overlay на всём крае, ловит курсор поверх окон.
         trigger_window.init_layer_shell();
-        trigger_window.set_layer(Layer::Top);
         trigger_window.set_namespace("planker-trigger");
         trigger_window.set_exclusive_zone(0);
-        configure_anchors_for_position(&trigger_window, state.borrow().config.position);
+        configure_trigger_anchors(&trigger_window, pos);
+        trigger_window.set_layer(Layer::Overlay);
     } else {
-        // На X11 отдельный edge-trigger-оверлей не имеет смысла: док всегда виден.
+        // На X11 / без layer-shell trigger не нужен: док всегда видим.
+        setup_x11_frameless(&trigger_window);
         trigger_window.set_visible(false);
     }
 
     let trigger_area = DrawingArea::new();
+    trigger_area.set_hexpand(true);
+    trigger_area.set_vexpand(true);
     trigger_window.set_child(Some(&trigger_area));
 
     let area = DrawingArea::new();
@@ -563,15 +959,24 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
     apply_layer_state(&dock_window, &trigger_window, &state.borrow());
     update_window_and_area_size(&dock_window, &trigger_window, &area, &trigger_area, &state.borrow());
 
-    let trigger_motion = EventControllerMotion::new();
-    {
+    // Обработчик наведения: и на DrawingArea, и на само окно trigger.
+    let raise_from_trigger = Rc::new({
         let st_trig = state.clone();
         let dock_win_trig = dock_window.clone();
         let trig_win_trig = trigger_window.clone();
         let area_trig = area.clone();
-        trigger_motion.connect_enter(move |_, _, _| {
+        move || {
             {
                 let mut st = st_trig.borrow_mut();
+                debug_log(
+                    st.config.debug_logs,
+                    &format!(
+                        "trigger enter (layer_shell_ok={}, hide_mode={:?}, visible={})",
+                        st.layer_shell_ok,
+                        st.config.hide_mode,
+                        trig_win_trig.is_visible()
+                    ),
+                );
                 st.hovered = true;
                 st.last_pointer_motion = Instant::now();
                 st.raised_over_windows = true;
@@ -579,11 +984,94 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
             }
             ensure_tick(&area_trig, &dock_win_trig, &trig_win_trig, &st_trig);
             area_trig.queue_draw();
-        });
+        }
+    });
+    let leave_from_trigger = Rc::new({
+        let st_tl = state.clone();
+        let dock_win_tl = dock_window.clone();
+        let trig_win_tl = trigger_window.clone();
+        let area_tl = area.clone();
+        move || {
+            let Ok(mut st) = st_tl.try_borrow_mut() else {
+                let st_d = st_tl.clone();
+                let dw_d = dock_win_tl.clone();
+                let tw_d = trig_win_tl.clone();
+                let ar_d = area_tl.clone();
+                glib::idle_add_local_once(move || {
+                    if let Ok(mut st2) = st_d.try_borrow_mut() {
+                        if st2.active_drag.is_none() && st2.last_pointer_motion.elapsed().as_millis() >= 250 {
+                            st2.hovered = false;
+                        }
+                    }
+                    ensure_tick(&ar_d, &dw_d, &tw_d, &st_d);
+                });
+                return;
+            };
+            if st.active_drag.is_none() && st.last_pointer_motion.elapsed().as_millis() >= 250 {
+                st.hovered = false;
+            }
+            drop(st);
+            ensure_tick(&area_tl, &dock_win_tl, &trig_win_tl, &st_tl);
+        }
+    });
+    {
+        let raise_e = raise_from_trigger.clone();
+        let raise_m = raise_from_trigger.clone();
+        let leave_t = leave_from_trigger.clone();
+        let trigger_motion = EventControllerMotion::new();
+        trigger_motion.connect_enter(move |_, _, _| raise_e());
+        trigger_motion.connect_motion(move |_, _, _| raise_m());
+        trigger_motion.connect_leave(move |_| leave_t());
+        trigger_area.add_controller(trigger_motion);
     }
-    trigger_area.add_controller(trigger_motion);
+    {
+        let raise_e = raise_from_trigger.clone();
+        let raise_m = raise_from_trigger;
+        let leave_t = leave_from_trigger;
+        let trigger_win_motion = EventControllerMotion::new();
+        trigger_win_motion.connect_enter(move |_, _, _| raise_e());
+        trigger_win_motion.connect_motion(move |_, _, _| raise_m());
+        trigger_win_motion.connect_leave(move |_| leave_t());
+        trigger_window.add_controller(trigger_win_motion);
+    }
+
+    // Контроллер на dock_window объявляем раньше motion на area, чтобы
+    // обработчик leave на area мог проверять dock_motion.contains_pointer().
+    let dock_motion = EventControllerMotion::new();
 
     let motion = EventControllerMotion::new();
+    {
+        let state_enter = state.clone();
+        let dock_win_enter = dock_window.clone();
+        let trig_win_enter = trigger_window.clone();
+        let area_enter = area.clone();
+        motion.connect_enter(move |_, x, y| {
+            {
+                let mut st = state_enter.borrow_mut();
+                let is_vert = st.config.position.is_vertical();
+                let visible_config = effective_config(&st);
+                let frame = compute_frame(
+                    &visible_config,
+                    &st.theme,
+                    st.smooth_pointer_along,
+                    st.zoom_strength,
+                    st.preview_insert_at,
+                );
+                let along = pointer_to_along(&area_enter, is_vert, frame.dock_length, x, y);
+                st.target_pointer_along = Some(along);
+                if st.smooth_pointer_along.is_none() {
+                    st.smooth_pointer_along = Some(along);
+                }
+                st.hovered = true;
+                st.last_pointer_motion = Instant::now();
+                if !st.raised_over_windows {
+                    st.raised_over_windows = true;
+                    apply_layer_state(&dock_win_enter, &trig_win_enter, &st);
+                }
+            }
+            ensure_tick(&area_enter, &dock_win_enter, &trig_win_enter, &state_enter);
+        });
+    }
     {
         let state_move = state.clone();
         let dock_win_move = dock_window.clone();
@@ -621,18 +1109,81 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
         let dock_win_leave = dock_window.clone();
         let trig_win_leave = trigger_window.clone();
         let area_leave = area.clone();
+        let dm_check = dock_motion.clone();
         motion.connect_leave(move |_| {
+            if dm_check.contains_pointer() {
+                return;
+            }
             {
                 let mut st = state_leave.borrow_mut();
                 if st.active_drag.is_none() {
                     st.target_pointer_along = None;
                     st.hovered = false;
+                    st.last_pointer_motion = Instant::now();
                 }
             }
             ensure_tick(&area_leave, &dock_win_leave, &trig_win_leave, &state_leave);
         });
     }
     area.add_controller(motion);
+
+    // Контроллер на dock_window: отслеживает реальное нахождение курсора в окне дока.
+    // Пока указатель находится внутри dock_window (включая наведение на любую иконку),
+    // hovered остаётся true, а при уходе с dock_window сбрасывается в false.
+    {
+        let st_dm = state.clone();
+        let dw_dm = dock_window.clone();
+        let tw_dm = trigger_window.clone();
+        let ar_dm = area.clone();
+        dock_motion.connect_enter(move |_, _, _| {
+            {
+                let mut st = st_dm.borrow_mut();
+                st.hovered = true;
+                st.last_pointer_motion = Instant::now();
+                if !st.raised_over_windows {
+                    st.raised_over_windows = true;
+                    apply_layer_state(&dw_dm, &tw_dm, &st);
+                }
+            }
+            ensure_tick(&ar_dm, &dw_dm, &tw_dm, &st_dm);
+        });
+    }
+    {
+        let st_dmov = state.clone();
+        let dw_dmov = dock_window.clone();
+        let tw_dmov = trigger_window.clone();
+        let ar_dmov = area.clone();
+        dock_motion.connect_motion(move |_, _, _| {
+            {
+                let mut st = st_dmov.borrow_mut();
+                st.hovered = true;
+                st.last_pointer_motion = Instant::now();
+                if !st.raised_over_windows {
+                    st.raised_over_windows = true;
+                    apply_layer_state(&dw_dmov, &tw_dmov, &st);
+                }
+            }
+            ensure_tick(&ar_dmov, &dw_dmov, &tw_dmov, &st_dmov);
+        });
+    }
+    {
+        let st_dl = state.clone();
+        let dw_dl = dock_window.clone();
+        let tw_dl = trigger_window.clone();
+        let ar_dl = area.clone();
+        dock_motion.connect_leave(move |_| {
+            {
+                let mut st = st_dl.borrow_mut();
+                if st.active_drag.is_none() {
+                    st.target_pointer_along = None;
+                    st.hovered = false;
+                    st.last_pointer_motion = Instant::now();
+                }
+            }
+            ensure_tick(&ar_dl, &dw_dl, &tw_dl, &st_dl);
+        });
+    }
+    dock_window.add_controller(dock_motion);
 
     setup_external_drop(&dock_window, &trigger_window, &area, &trigger_area, state.clone());
     setup_item_drag_and_click(&dock_window, &trigger_window, &area, &trigger_area, state.clone());
@@ -676,14 +1227,19 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
         let dw_guard = dock_window.clone();
         let tw_guard = trigger_window.clone();
         glib::timeout_add_local(Duration::from_millis(250), move || {
-            const AUTOHIDE_GRACE_MS: u128 = 1500;
+            const AUTOHIDE_GRACE_MS: u128 = 900;
             let mut armed_tick = false;
             {
                 let mut st = st_guard.borrow_mut();
-                if st.hovered
+                // На X11 (без layer-shell) видимость дока управляется polling'ом
+                // через cursor_over_dock, а не флагом hovered. Принудительный сброс
+                // hovered здесь вызывал дребезг: мышь неподвижна над выдвинутым
+                // доком, 900мс спустя флаг падал, и polling терял «над доком».
+                // Поэтому safety-таймер сброса hovered работает только на Wayland.
+                if st.layer_shell_ok
+                    && st.hovered
                     && st.active_drag.is_none()
                     && !st.menu_open
-                    && st.settings_window.is_none()
                     && st.last_pointer_motion.elapsed().as_millis() >= AUTOHIDE_GRACE_MS
                 {
                     st.hovered = false;
@@ -702,6 +1258,44 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
     trigger_window.present();
     dock_window.present();
     update_window_and_area_size(&dock_window, &trigger_window, &area, &trigger_area, &state.borrow());
+    // X11 / no-layer-shell: после map выставляем размер и пытаемся прижать к краю.
+    if !state.borrow().layer_shell_ok {
+        position_x11_dock(&dock_window, &state.borrow());
+        #[cfg(feature = "x11")]
+        x11_init_and_sync(&dock_window, &state);
+    } else {
+        debug_log(
+            state.borrow().config.debug_logs,
+            &format!(
+                "after present: trigger visible={} default_size≈{:?}x{:?} dock visible={}",
+                trigger_window.is_visible(),
+                trigger_window.default_width(),
+                trigger_window.default_height(),
+                dock_window.is_visible()
+            ),
+        );
+        // Input-region после map; вешаем connect_layout на surface сразу и повторяем
+        // проверку после configure KWin (150ms / 400ms), чтобы триггер был готов с старта.
+        ensure_trigger_input_region(&trigger_window);
+        if let Some(surface) = trigger_window.surface() {
+            let tw_lay = trigger_window.clone();
+            surface.connect_layout(move |_, _, _| {
+                ensure_trigger_input_region(&tw_lay);
+            });
+        }
+        for delay_ms in [50_u64, 150_u64, 400_u64] {
+            let tw = trigger_window.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
+                ensure_trigger_input_region(&tw);
+                if let Some(surface) = tw.surface() {
+                    let tw2 = tw.clone();
+                    surface.connect_layout(move |_, _, _| {
+                        ensure_trigger_input_region(&tw2);
+                    });
+                }
+            });
+        }
+    }
 }
 
 fn configure_anchors_for_position(win: &ApplicationWindow, pos: DockPosition) {
@@ -710,6 +1304,38 @@ fn configure_anchors_for_position(win: &ApplicationWindow, pos: DockPosition) {
         win.set_margin(edge, 0);
     }
     win.set_anchor(position_to_edge(pos), true);
+    win.set_exclusive_zone(0);
+}
+
+/// Trigger растягиваем на весь край экрана (left+right или top+bottom),
+/// иначе на KWin узкая полоска по центру/слева часто не получает pointer enter.
+fn configure_trigger_anchors(win: &ApplicationWindow, pos: DockPosition) {
+    for edge in [Edge::Bottom, Edge::Top, Edge::Left, Edge::Right] {
+        win.set_anchor(edge, false);
+        win.set_margin(edge, 0);
+    }
+    match pos {
+        DockPosition::Bottom => {
+            win.set_anchor(Edge::Bottom, true);
+            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Right, true);
+        }
+        DockPosition::Top => {
+            win.set_anchor(Edge::Top, true);
+            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Right, true);
+        }
+        DockPosition::Left => {
+            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Top, true);
+            win.set_anchor(Edge::Bottom, true);
+        }
+        DockPosition::Right => {
+            win.set_anchor(Edge::Right, true);
+            win.set_anchor(Edge::Top, true);
+            win.set_anchor(Edge::Bottom, true);
+        }
+    }
     win.set_exclusive_zone(0);
 }
 
@@ -1180,35 +1806,53 @@ fn apply_layer_state(
     trigger_window: &ApplicationWindow,
     st: &DockState,
 ) {
-    // На X11 layer-shell недоступен — док всегда виден как безрамочное окно.
-    if !st.is_wayland {
+    // Изоляция: layer-shell API вызываем ТОЛЬКО при layer_shell_ok.
+    // На X11 / Wayland без протокола — док всегда видим, trigger скрыт.
+    if !st.layer_shell_ok {
         trigger_window.set_visible(false);
         return;
     }
+    // По протоколу fullscreen обычно на слое Top. Чтобы док всплывал
+    // поверх полноэкранных окон на KWin, raised → Overlay, не Top.
     let layer = match st.config.hide_mode {
-        HideMode::AlwaysOnTop => Layer::Top,
+        HideMode::AlwaysOnTop => Layer::Overlay,
         HideMode::Autohide => Layer::Top,
         HideMode::SmartOverlay => {
-            let settings_open = st.settings_window.is_some();
             if st.raised_over_windows
                 || st.hovered
                 || st.menu_open
                 || st.active_drag.is_some()
-                || settings_open
             {
-                Layer::Top
+                Layer::Overlay
             } else {
                 Layer::Bottom
             }
         }
     };
+    debug_log(
+        st.config.debug_logs,
+        &format!(
+            "apply_layer_state → {:?} (raised={}, hovered={}, menu={}, hide_mode={:?})",
+            layer,
+            st.raised_over_windows,
+            st.hovered,
+            st.menu_open,
+            st.config.hide_mode
+        ),
+    );
     dock_window.set_layer(layer);
 
     let trigger_active = matches!(
         st.config.hide_mode,
         HideMode::SmartOverlay | HideMode::Autohide
-    ) && !st.raised_over_windows && !st.hovered;
+    ) && !st.raised_over_windows
+        && !st.hovered;
     trigger_window.set_visible(trigger_active);
+    // Trigger на Overlay — иначе над fullscreen курсор не попадёт в полоску.
+    if trigger_active {
+        trigger_window.set_layer(Layer::Overlay);
+        ensure_trigger_input_region(trigger_window);
+    }
 }
 
 fn update_window_and_area_size(
@@ -1223,27 +1867,43 @@ fn update_window_and_area_size(
     let len = (frame.dock_length + (SIDE_MARGIN + ZOOM_LENGTH_PAD) * 2.0).ceil() as i32;
     let thick = compute_total_thickness(st).ceil() as i32;
 
+    // Толщина trigger: 8px; при layer-shell растянут на весь край якорями.
+    const TRIGGER_PX: i32 = 14;
+    // Запрашиваем размер текущего монитора, чтобы trigger_window сразу при первом map
+    // имел полную длину экрана (в KWin layer-shell default_size=1x14 до первого layout
+    // мапит surface 1px в левом углу, из-за чего первый вызов срабатывал только в углу).
+    let (mon_w, mon_h) = gdk::Display::default()
+        .and_then(|d| d.monitors().item(0))
+        .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+        .map(|m| (m.geometry().width().max(len), m.geometry().height().max(len)))
+        .unwrap_or((len.max(1920), len.max(1080)));
+
     if st.config.position.is_vertical() {
         area.set_content_width(thick);
         area.set_content_height(len);
         area.set_size_request(thick, len);
         dock_window.set_default_size(thick, len);
-        trigger_area.set_content_width(2);
-        trigger_area.set_content_height(len);
-        trigger_area.set_size_request(2, len);
-        trigger_window.set_default_size(2, len);
+        let trig_len = if st.layer_shell_ok { mon_h } else { len };
+        trigger_area.set_content_width(TRIGGER_PX);
+        trigger_area.set_content_height(trig_len);
+        trigger_area.set_size_request(TRIGGER_PX, trig_len);
+        trigger_window.set_default_size(TRIGGER_PX, trig_len);
     } else {
         area.set_content_width(len);
         area.set_content_height(thick);
         area.set_size_request(len, thick);
         dock_window.set_default_size(len, thick);
-        trigger_area.set_content_width(len);
-        trigger_area.set_content_height(2);
-        trigger_area.set_size_request(len, 2);
-        trigger_window.set_default_size(len, 2);
+        let trig_len = if st.layer_shell_ok { mon_w } else { len };
+        trigger_area.set_content_width(trig_len);
+        trigger_area.set_content_height(TRIGGER_PX);
+        trigger_area.set_size_request(trig_len, TRIGGER_PX);
+        trigger_window.set_default_size(trig_len, TRIGGER_PX);
     }
     area.queue_resize();
     trigger_area.queue_resize();
+    if st.layer_shell_ok && trigger_window.is_visible() {
+        ensure_trigger_input_region(trigger_window);
+    }
 }
 
 fn get_or_load_icon_surface<'a>(
@@ -1710,12 +2370,13 @@ fn draw_dock(cr: &cairo::Context, width: f64, height: f64, st: &mut DockState) {
         // Папки не показывают индикатор запущенного приложения — их «индикатор»
         // это само наличие миниатюр внутри стеклянного квадрата (см. draw_folder_icon).
 
-        // Название приложения под иконкой (когда включён show_app_names).
-        // Только для горизонтального дока (Bottom/Top) — на вертикальном
-        // подпись сбоку неудобна. Имя берём из effective_config по source_index,
-        // чтобы покрыть и закреплённые, и временные (незапиненные) элементы,
-        // и docklet'ы. Имя docklet'а локализуем через tr(), если это trash/battery.
-        if !is_being_dragged && st.config.show_app_names
+        // Название приложения над иконкой при наведении (как в macOS Dock);
+        // при открытии меню скрывается, чтобы не накладывалось на меню.
+        let is_hovered_item = st.hovered
+            && !st.menu_open
+            && st.smooth_pointer_along.and_then(|al| hit_test_item(&frame, al)) == Some(item.source_index);
+        if !is_being_dragged
+            && is_hovered_item
             && !item.is_separator
             && matches!(st.config.position, DockPosition::Bottom | DockPosition::Top)
         {
@@ -1728,9 +2389,9 @@ fn draw_dock(cr: &cairo::Context, width: f64, height: f64, st: &mut DockState) {
                 }
             });
             if let Some(n) = name {
-                let icon_bottom = cy + size * 0.5;
-                let max_w = size * 1.4 + 8.0;
-                draw_app_name(cr, cx, icon_bottom, &n, alpha, max_w);
+                let icon_top = cy - size * 0.5;
+                let max_w = (size * 1.8 + 24.0).max(110.0);
+                draw_app_name(cr, cx, icon_top, &n, alpha, max_w);
             }
         }
     }
@@ -1876,7 +2537,7 @@ fn draw_cached_icon(
 fn draw_app_name(
     cr: &cairo::Context,
     cx: f64,
-    icon_bottom: f64,
+    icon_top: f64,
     name: &str,
     alpha: f64,
     max_width: f64,
@@ -1885,20 +2546,27 @@ fn draw_app_name(
         return;
     }
     let _ = cr.save();
-    cr.select_font_face("Noto Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-    cr.set_font_size(10.0);
-    // Подбираем обрезку «…» под max_width.
+    cr.select_font_face("Noto Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(11.0);
     let display = truncate_to_width(cr, name, max_width);
-    // text_extents возвращает Result и TextExtents не impl Default,
-    // поэтому разбираем вручную (методы width()/x_bearing(), не поля).
-    let (tw, xb) = match cr.text_extents(&display) {
-        Ok(e) => (e.width(), e.x_bearing()),
-        Err(_) => (0.0, 0.0),
+    let (tw, th, xb, yb) = match cr.text_extents(&display) {
+        Ok(e) => (e.width(), e.height(), e.x_bearing(), e.y_bearing()),
+        Err(_) => (0.0, 11.0, 0.0, -10.0),
     };
-    let tx = cx - tw * 0.5 - xb;
-    let ty = icon_bottom + 12.0; // 12px от низа иконки до базовой линии
+    let pad_x = 8.0;
+    let pad_y = 4.0;
+    let box_w = tw + pad_x * 2.0;
+    let box_h = th.max(11.0) + pad_y * 2.0;
+    let box_x = cx - box_w * 0.5;
+    let box_y = (icon_top - box_h - 6.0).max(2.0);
+    rounded_rect(cr, box_x, box_y, box_w, box_h, 6.0);
+    cr.set_source_rgba(0.10, 0.12, 0.16, 0.86 * alpha);
+    let _ = cr.fill();
+
+    let tx = box_x + pad_x - xb;
+    let ty = box_y + pad_y - yb;
     cr.move_to(tx, ty);
-    cr.set_source_rgba(0.95, 0.96, 0.98, 0.82 * alpha);
+    cr.set_source_rgba(0.97, 0.98, 1.0, 0.96 * alpha);
     let _ = cr.show_text(&display);
     let _ = cr.restore();
 }
@@ -1935,7 +2603,7 @@ fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
 }
 
 fn make_setting_row(caption: &str, widget: &impl IsA<gtk4::Widget>) -> GtkBox {
-    let row = GtkBox::new(Orientation::Horizontal, 12);
+    let row = GtkBox::new(Orientation::Horizontal, 8);
     let lbl = Label::new(Some(caption));
     lbl.set_xalign(0.0);
     lbl.set_hexpand(true);
@@ -1963,11 +2631,25 @@ fn open_gtk_settings_window(
     let win = Window::builder()
         .application(app)
         .title(tr(TextKey::SettingsTitle))
-        .default_width(460)
-        .default_height(350)
+        .icon_name("planker")
+        .default_width(420)
+        .default_height(290)
+        .decorated(true)
         .resizable(false)
         .build();
+    win.set_size_request(420, 280);
     win.add_css_class("planker-settings-win");
+    {
+        let st_act = state.clone();
+        let dock_w = dock_window.clone();
+        let trig_w = trigger_window.clone();
+        let area_c = area.clone();
+        win.connect_is_active_notify(move |_| {
+            let st = st_act.borrow();
+            apply_layer_state(&dock_w, &trig_w, &st);
+            area_c.queue_draw();
+        });
+    }
 
     {
         let st_close = state.clone();
@@ -1990,30 +2672,25 @@ fn open_gtk_settings_window(
         });
     }
 
-    let outer = GtkBox::new(Orientation::Vertical, 10);
-    outer.set_margin_top(14);
-    outer.set_margin_bottom(14);
-    outer.set_margin_start(14);
-    outer.set_margin_end(14);
-
-    let top_bar = GtkBox::new(Orientation::Horizontal, 8);
-    let title_lbl = Label::new(Some(tr(TextKey::SettingsTitle)));
-    title_lbl.add_css_class("settings-title");
-    title_lbl.set_xalign(0.0);
-    title_lbl.set_hexpand(true);
-    top_bar.append(&title_lbl);
+    let outer = GtkBox::new(Orientation::Vertical, 6);
+    outer.set_margin_top(10);
+    outer.set_margin_bottom(10);
+    outer.set_margin_start(10);
+    outer.set_margin_end(10);
 
     let stack = Stack::new();
     stack.set_vexpand(true);
+    stack.set_vhomogeneous(false);
+    stack.set_hhomogeneous(false);
     stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
     stack.set_transition_duration(120);
 
     let switcher = StackSwitcher::new();
     switcher.set_stack(Some(&stack));
-    top_bar.append(&switcher);
-    outer.append(&top_bar);
+    switcher.set_halign(gtk4::Align::Center);
+    outer.append(&switcher);
 
-    let page_general = GtkBox::new(Orientation::Vertical, 10);
+    let page_general = GtkBox::new(Orientation::Vertical, 6);
     page_general.add_css_class("settings-card");
 
     // Размер панели (== размер иконок; как в оригинальном Plank — 16..128, default 48).
@@ -2061,10 +2738,14 @@ fn open_gtk_settings_window(
                 "always-on-top" => HideMode::AlwaysOnTop,
                 _ => HideMode::SmartOverlay,
             };
-            let mut st = st_c.borrow_mut();
-            st.config.hide_mode = mode;
-            let _ = st.config.save(&st.config_path);
-            apply_layer_state(&dw, &tw, &st);
+            {
+                let mut st = st_c.borrow_mut();
+                st.config.hide_mode = mode;
+                let _ = st.config.save(&st.config_path);
+                apply_layer_state(&dw, &tw, &st);
+            }
+            #[cfg(feature = "x11")]
+            x11_sync_layout(&st_c);
         });
     }
     page_general.append(&make_setting_row(tr(TextKey::HideMode), &mode_combo));
@@ -2098,12 +2779,19 @@ fn open_gtk_settings_window(
             {
                 let mut st = st_c.borrow_mut();
                 st.config.position = pos;
-                configure_anchors_for_position(&dw, pos);
-                configure_anchors_for_position(&tw, pos);
+                // Якоря layer-shell — только на Wayland+layer-shell path.
+                if st.layer_shell_ok {
+                    configure_anchors_for_position(&dw, pos);
+                    configure_trigger_anchors(&tw, pos);
+                } else {
+                    position_x11_dock(&dw, &st);
+                }
                 let _ = st.config.save(&st.config_path);
                 apply_layer_state(&dw, &tw, &st);
                 update_window_and_area_size(&dw, &tw, &ar, &ta, &st);
             }
+            #[cfg(feature = "x11")]
+            x11_sync_layout(&st_c);
             ar.queue_draw();
         });
     }
@@ -2135,6 +2823,20 @@ fn open_gtk_settings_window(
     }
     page_general.append(&make_setting_row(tr(TextKey::Items), &add_sep_btn));
 
+
+
+
+    let general_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(205)
+        .max_content_height(235)
+        .propagate_natural_height(false)
+        .child(&page_general)
+        .build();
+    let page_behavior = GtkBox::new(Orientation::Vertical, 6);
+    page_behavior.add_css_class("settings-card");
+
     // Стиль индикатора запущенных приложений
     let ind_combo = ComboBoxText::new();
     ind_combo.append(Some("circle"), tr(TextKey::IndicatorDot));
@@ -2158,7 +2860,7 @@ fn open_gtk_settings_window(
             area_c.queue_draw();
         });
     }
-    page_general.append(&make_setting_row(tr(TextKey::Indicator), &ind_combo));
+    page_behavior.append(&make_setting_row(tr(TextKey::Indicator), &ind_combo));
 
     let unpinned_toggle = CheckButton::with_label(tr(TextKey::ShowUnpinnedRunning));
     unpinned_toggle.set_active(state.borrow().config.show_unpinned_running);
@@ -2181,7 +2883,7 @@ fn open_gtk_settings_window(
             area_c.queue_draw();
         });
     }
-    page_general.append(&unpinned_toggle);
+    page_behavior.append(&unpinned_toggle);
 
     // Трей-приложения: по умолчанию закреплённая иконка горит «запущено»,
     // даже если у программы нет окна (трей/фоновый процесс). Это удобно для
@@ -2205,7 +2907,23 @@ fn open_gtk_settings_window(
             area_c.queue_draw();
         });
     }
-    page_general.append(&tray_toggle);
+    page_behavior.append(&tray_toggle);
+
+    // Защита от полноэкранных приложений (игры в Wine/Proton, видео, браузер).
+    // Вкл. по умолчанию — док не вылезает и не перехватывает мышь, пока активно
+    // fullscreen-окно. Действует только на X11 (на Wayland poller не работает).
+    let fullscreen_toggle = CheckButton::with_label(tr(TextKey::SuppressInFullscreen));
+    fullscreen_toggle.set_active(state.borrow().config.suppress_in_fullscreen);
+    fullscreen_toggle.set_tooltip_text(Some(tr(TextKey::SuppressInFullscreenTooltip)));
+    {
+        let st_c = state.clone();
+        fullscreen_toggle.connect_toggled(move |cb| {
+            let mut st = st_c.borrow_mut();
+            st.config.suppress_in_fullscreen = cb.is_active();
+            let _ = st.config.save(&st.config_path);
+        });
+    }
+    page_behavior.append(&fullscreen_toggle);
 
     // Docklet «Корзина» — показывает в конце дока иконку user-trash.
     let trash_toggle = CheckButton::with_label(tr(TextKey::ShowTrash));
@@ -2224,7 +2942,7 @@ fn open_gtk_settings_window(
             ar.queue_draw();
         });
     }
-    page_general.append(&trash_toggle);
+    page_behavior.append(&trash_toggle);
 
     // Docklet «Батарея» — показывает иконку заряда (только если батарея есть).
     let battery_toggle = CheckButton::with_label(tr(TextKey::ShowBattery));
@@ -2243,7 +2961,7 @@ fn open_gtk_settings_window(
             ar.queue_draw();
         });
     }
-    page_general.append(&battery_toggle);
+    page_behavior.append(&battery_toggle);
 
     // --- Язык интерфейса ---
     // Список поддерживаемых языков. При смене — выставляем активный язык
@@ -2266,7 +2984,7 @@ fn open_gtk_settings_window(
             let _ = st.config.save(&st.config_path);
         });
     }
-    page_general.append(&make_setting_row(tr(TextKey::Language), &lang_combo));
+    page_behavior.append(&make_setting_row(tr(TextKey::Language), &lang_combo));
 
     // --- Галочка «Отображать названия приложений» ---
     // Под каждой иконкой рисуется имя приложения (увеличивает высоту панели).
@@ -2287,9 +3005,19 @@ fn open_gtk_settings_window(
             ar.queue_draw();
         });
     }
-    page_general.append(&names_toggle);
+    page_behavior.append(&names_toggle);
 
-    stack.add_titled(&page_general, Some("general"), tr(TextKey::TabGeneral));
+    let behavior_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(185)
+        .max_content_height(215)
+        .propagate_natural_height(false)
+        .child(&page_behavior)
+        .build();
+
+    stack.add_titled(&general_scroll, Some("general"), tr(TextKey::TabGeneral));
+    stack.add_titled(&behavior_scroll, Some("behavior"), tr(TextKey::TabBehavior));
 
     let page_zoom = GtkBox::new(Orientation::Vertical, 10);
     page_zoom.add_css_class("settings-card");
@@ -2339,10 +3067,18 @@ fn open_gtk_settings_window(
 
     let theme_combo = ComboBoxText::new();
     let active_theme = state.borrow().config.theme_name.clone();
-    for tname in discover_themes() {
-        theme_combo.append(Some(&tname), &tname);
+    let discovered_themes = discover_themes();
+    let mut matched_id = active_theme.clone();
+    for tname in &discovered_themes {
+        theme_combo.append(Some(tname), tname);
+        if tname.eq_ignore_ascii_case(&active_theme) {
+            matched_id = tname.clone();
+        }
     }
-    theme_combo.set_active_id(Some(&active_theme));
+    if !discovered_themes.iter().any(|t| t.eq_ignore_ascii_case(&active_theme)) && !active_theme.trim().is_empty() {
+        theme_combo.append(Some(&active_theme), &active_theme);
+    }
+    theme_combo.set_active_id(Some(&matched_id));
     {
         let st_c = state.clone();
         let dw = dock_window.clone();
@@ -2355,9 +3091,11 @@ fn open_gtk_settings_window(
             {
                 let mut st = st_c.borrow_mut();
                 st.config.theme_name = chosen_str.clone();
-                st.theme = resolve_theme_file(&chosen_str)
+                let mut loaded = resolve_theme_file(&chosen_str)
                     .map(|p| load_dock_theme(&p))
                     .unwrap_or_else(PlankTheme::default);
+                loaded.normalize_for_icon_size(st.config.icon_size);
+                st.theme = loaded;
                 let _ = st.config.save(&st.config_path);
                 update_window_and_area_size(&dw, &tw, &ar, &ta, &st);
             }
@@ -2366,38 +3104,7 @@ fn open_gtk_settings_window(
     }
     page_theme.append(&make_setting_row(tr(TextKey::Theme), &theme_combo));
 
-    let backend_combo = ComboBoxText::new();
-    backend_combo.append(Some("auto"), tr(TextKey::BackendAuto));
-    backend_combo.append(Some("gtk"), tr(TextKey::BackendGtk));
-    backend_combo.append(Some("qt"), tr(TextKey::BackendQt));
-    let cur_backend = match state.borrow().config.backend {
-        BackendKind::Auto => "auto",
-        BackendKind::Gtk => "gtk",
-        BackendKind::Qt => "qt",
-    };
-    backend_combo.set_active_id(Some(cur_backend));
 
-    let apply_backend_btn = Button::with_label(tr(TextKey::RestartWithBackend));
-    {
-        let st_c = state.clone();
-        let bc_clone = backend_combo.clone();
-        apply_backend_btn.connect_clicked(move |_| {
-            let kind = match bc_clone.active_id().as_deref() {
-                Some("qt") => BackendKind::Qt,
-                Some("gtk") => BackendKind::Gtk,
-                _ => BackendKind::Auto,
-            };
-            {
-                let mut st = st_c.borrow_mut();
-                st.config.backend = kind;
-                let _ = st.config.save(&st.config_path);
-            }
-            let args: Vec<String> = std::env::args().skip(1).collect();
-            let _ = restart_process(&args);
-        });
-    }
-    page_theme.append(&make_setting_row(tr(TextKey::RenderBackend), &backend_combo));
-    page_theme.append(&make_setting_row(tr(TextKey::ApplyBackend), &apply_backend_btn));
     stack.add_titled(&page_theme, Some("theme"), tr(TextKey::TabTheme));
 
     // --- Вкладка «Папки» -----------------------------------------------------
@@ -2432,6 +3139,7 @@ fn open_gtk_settings_window(
     let folder_hint = Label::new(Some(tr(TextKey::FolderHint)));
     folder_hint.set_xalign(0.0);
     folder_hint.set_wrap(true);
+    folder_hint.set_max_width_chars(46);
     folder_hint.add_css_class("settings-subtitle");
     page_folders.append(&folder_hint);
 
@@ -2524,10 +3232,37 @@ fn open_gtk_settings_window(
     outer.append(&stack);
 
     let footer = GtkBox::new(Orientation::Horizontal, 8);
-    let hint = Label::new(Some(tr(TextKey::SettingsFooterNote)));
+    // Живой статус backend/темы — сразу видно без терминала.
+    let status_text = {
+        let st = state.borrow();
+        let backend = match (st.is_wayland, st.layer_shell_ok) {
+            (true, true) => "Wayland+layer-shell",
+            (true, false) => "Wayland (нет layer-shell)",
+            (false, _) => "X11",
+        };
+        let (gtk_t, icon_t) = gtk4::Settings::default()
+            .map(|s| {
+                (
+                    s.gtk_theme_name()
+                        .unwrap_or_else(|| glib::GString::from("?"))
+                        .to_string(),
+                    s.gtk_icon_theme_name()
+                        .unwrap_or_else(|| glib::GString::from("?"))
+                        .to_string(),
+                )
+            })
+            .unwrap_or_else(|| ("?".into(), "?".into()));
+        format!("{backend} · GTK:{gtk_t} · icons:{icon_t}")
+    };
+    let hint = Label::new(Some(&status_text));
     hint.add_css_class("settings-subtitle");
     hint.set_xalign(0.0);
     hint.set_hexpand(true);
+    hint.set_tooltip_text(Some(
+        "Диагностика: ~/.config/planker/debug.log\n\
+         Тема окна = GTK (не Qt Breeze Dolphin).\n\
+         Smart Overlay только при Wayland+layer-shell.",
+    ));
     footer.append(&hint);
 
     let backup_status = Label::new(None);
@@ -2994,7 +3729,34 @@ fn setup_context_menu(
     let menu_box = box_layout.clone();
     popover.set_child(Some(&box_layout));
 
-    let right_click = GestureClick::new();
+    
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn serialize_entries_json(entries: &[(String, String)]) -> String {
+    let mut parts = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        parts.push(format!("[{},{}]", escape_json_str(k), escape_json_str(v)));
+    }
+    format!("[{}]", parts.join(","))
+}
+
+let right_click = GestureClick::new();
     right_click.set_button(3);
     let pop_click = popover.clone();
     let st_click = state.clone();
@@ -3005,13 +3767,13 @@ fn setup_context_menu(
     let app_rc = app.clone();
     let menu_box_rc = menu_box.clone();
 
+
     right_click.connect_released(move |_, _, x, y| {
+        let mut st = st_click.borrow_mut();
         // Очищаем старое меню
         while let Some(child) = menu_box_rc.first_child() {
             menu_box_rc.remove(&child);
         }
-
-        let mut st = st_click.borrow_mut();
         st.menu_open = true;
         let visible_config = effective_config(&st);
         let frame = compute_frame(
@@ -3225,32 +3987,23 @@ fn setup_context_menu(
             remove_btn.set_has_frame(false);
             {
                 let st_clone = st_click.clone();
-                let dock_win = dock_win_rc.clone();
-                let trig_win = trig_win_rc.clone();
                 let area_clone = area_rc.clone();
-                let trig_ar = trig_ar_rc.clone();
+                let dw = dock_win_rc.clone();
+                let tw = trig_win_rc.clone();
+                let ta = trig_ar_rc.clone();
                 let pop_clone = pop_click.clone();
-                let clicked_for_remove = clicked.clone();
                 remove_btn.connect_clicked(move |_| {
-                    let mut changed = false;
-                    {
+                    pop_clone.popdown();
+                    let idx_opt = st_clone.borrow().last_right_click_idx;
+                    if let Some(idx) = idx_opt {
                         let mut st = st_clone.borrow_mut();
-                        st.last_right_click_idx = None;
-                        if let Some(item_id) = clicked_for_remove.as_ref().map(|item| item.id.clone()) {
-                            if let Some(idx) = st.config.items.iter().position(|item| item.id == item_id) {
-                                st.config.items.remove(idx);
-                                let _ = st.config.save(&st.config_path);
-                                update_window_and_area_size(
-                                    &dock_win, &trig_win, &area_clone, &trig_ar, &st,
-                                );
-                                changed = true;
-                            }
+                        if idx < st.config.items.len() {
+                            st.config.items.remove(idx);
+                            let _ = st.config.save(&st.config_path);
+                            update_window_and_area_size(&dw, &tw, &area_clone, &ta, &st);
                         }
                     }
-                    if changed {
-                        area_clone.queue_draw();
-                    }
-                    pop_clone.popdown();
+                    area_clone.queue_draw();
                 });
             }
             menu_box_rc.append(&remove_btn);
@@ -3279,3 +4032,417 @@ fn setup_context_menu(
     area.add_controller(right_click);
 }
 
+#[cfg(feature = "x11")]
+fn x11_init_and_sync(dock_window: &ApplicationWindow, state: &Rc<RefCell<DockState>>) {
+    if state.borrow().x11_ctx.is_none() {
+        match x11::imp::X11DockContext::from_gtk_window(dock_window) {
+            Ok(ctx) => {
+                let _ = ctx.enable_root_motion_events();
+                state.borrow_mut().x11_ctx = Some(ctx);
+                eprintln!("planker: X11-бэкенд активирован (edge-dock + struts + autohide).");
+            }
+            Err(err) => {
+                eprintln!("planker x11 init: {err}");
+                return;
+            }
+        }
+    }
+    x11_sync_layout(state);
+}
+
+#[cfg(feature = "x11")]
+fn x11_sync_layout(state: &Rc<RefCell<DockState>>) {
+    let (st_layer_ok_check, mode, pos, len, thick) = {
+        let st = state.borrow();
+        let cfg = effective_config(&st);
+        let frame = compute_frame(&cfg, &st.theme, None, 0.0, None);
+        let len = (frame.dock_length + (SIDE_MARGIN + ZOOM_LENGTH_PAD) * 2.0).ceil() as i32;
+        let thick = compute_total_thickness(&st).ceil() as i32;
+        (st.layer_shell_ok, st.config.hide_mode, st.config.position, len, thick)
+    };
+    if st_layer_ok_check {
+        return;
+    }
+
+    let always_on_top = matches!(mode, HideMode::AlwaysOnTop);
+    let is_smart_overlay = matches!(mode, HideMode::SmartOverlay);
+    // Концептуальный фикс: на X11 SmartOverlay ведёт себя как на Wayland —
+    // док ПОСТОЯННО стоит на краю (reveal_offset=0), никогда не сдвигается
+    // за пределы экрана. Окна просто перекрываются поверх него (hints=false,
+    // без _NET_WM_STATE_ABOVE). Анимация сдвига — это поведение Autohide,
+    // НЕ SmartOverlay. Раньше overlap-триггер запускал slide → качели.
+    if let Some(ctx) = state.borrow_mut().x11_ctx.as_mut() {
+        let _ = ctx.configure_dock_window_hints(always_on_top);
+        ctx.reveal_offset = 0;
+        ctx.hide_state = x11::X11HideState::Visible;
+        // При входе в SmartOverlay док стартует опущенным (под окнами); poller
+        // поднимет его по наведению курсора. При AlwaysOnTop — постоянно сверху.
+        ctx.raised = always_on_top;
+        if always_on_top {
+            // AlwaysOnTop резервирует полосу экрана (strut) и держит окно сверху.
+            let _ = ctx.set_strut(pos, len, thick);
+        } else {
+            // SmartOverlay и Autohide(вне poller) не занимают strut — окна могут
+            // перекрывать док. Autohide дополнительно сдвигает окно в poller.
+            let _ = ctx.clear_strut();
+        }
+        let _ = ctx.place_at_edge(pos, len, thick, 0);
+    }
+
+    // Poller нужен для Autohide (slide-hide) и SmartOverlay (raise/lower).
+    // AlwaysOnTop стоит на краю постоянно поверх всего — poller не нужен.
+    if matches!(mode, HideMode::Autohide | HideMode::SmartOverlay) {
+        if state.borrow().x11_poll_src.is_none() {
+            x11_start_autohide_poll(state);
+        }
+    } else {
+        if let Some(src) = state.borrow_mut().x11_poll_src.take() {
+            src.remove();
+        }
+        if let Some(src) = state.borrow_mut().x11_hide_delay_src.take() {
+            src.remove();
+        }
+        if let Some(src) = state.borrow_mut().x11_anim_src.take() {
+            src.remove();
+        }
+        // Гарантируем, что док стоит на месте (на случай если был в сдвинутом
+        // состоянии в момент переключения режима на AlwaysOnTop).
+        if let Some(ctx) = state.borrow().x11_ctx.as_ref() {
+            let _ = ctx.place_at_edge(pos, len, thick, 0);
+        }
+    }
+    let _ = is_smart_overlay;
+}
+
+#[cfg(feature = "x11")]
+fn x11_animate_reveal(
+    state: &Rc<RefCell<DockState>>,
+    target_offset: i32,
+    set_strut_on_finish: bool,
+) {
+    if let Some(src) = state.borrow_mut().x11_anim_src.take() {
+        src.remove();
+    }
+
+    let (pos, len, thick, start_offset) = {
+        let st = state.borrow();
+        let cfg = effective_config(&st);
+        let frame = compute_frame(&cfg, &st.theme, None, 0.0, None);
+        let len = (frame.dock_length + (SIDE_MARGIN + ZOOM_LENGTH_PAD) * 2.0).ceil() as i32;
+        let thick = compute_total_thickness(&st).ceil() as i32;
+        let cur = st
+            .x11_ctx
+            .as_ref()
+            .map(|c| c.reveal_offset)
+            .unwrap_or(if set_strut_on_finish { thick } else { 0 });
+        (st.config.position, len, thick, cur)
+    };
+
+    if state.borrow().config.debug_logs {
+        eprintln!(
+            "planker x11 ANIMATE: start_offset={start_offset} -> target={target_offset} \
+             set_strut_on_finish={set_strut_on_finish} pos={:?}",
+            pos
+        );
+    }
+
+    if start_offset == target_offset {
+        if let Some(ctx) = state.borrow().x11_ctx.as_ref() {
+            let _ = ctx.place_at_edge(pos, len, thick, target_offset);
+            let _ = ctx.clear_strut();
+        }
+        return;
+    }
+
+    let state_cb = state.clone();
+    let total_steps = 12_u32;
+    let mut step = 0_u32;
+
+    let src_id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+        step += 1;
+        let progress = x11::ease_out_cubic((step as f64) / (total_steps as f64));
+        let delta = (target_offset - start_offset) as f64;
+        let current_offset = (start_offset as f64 + delta * progress).round() as i32;
+
+        let done = step >= total_steps;
+        let final_offset = if done { target_offset } else { current_offset };
+
+        {
+            let mut st = state_cb.borrow_mut();
+            if let Some(ctx) = st.x11_ctx.as_mut() {
+                ctx.reveal_offset = final_offset;
+                ctx.hide_state = if done {
+                    if final_offset == 0 {
+                        x11::X11HideState::Visible
+                    } else {
+                        x11::X11HideState::Hidden
+                    }
+                } else if target_offset == 0 {
+                    x11::X11HideState::AnimatingShow
+                } else {
+                    x11::X11HideState::AnimatingHide
+                };
+
+                let _ = ctx.place_at_edge(pos, len, thick, final_offset);
+                if done {
+                    let _ = ctx.clear_strut();
+                }
+            }
+            if done {
+                st.x11_anim_src = None;
+            }
+        }
+
+        if done {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+
+    state.borrow_mut().x11_anim_src = Some(src_id);
+}
+
+#[cfg(feature = "x11")]
+fn x11_start_autohide_poll(state: &Rc<RefCell<DockState>>) {
+    if let Some(src) = state.borrow_mut().x11_poll_src.take() {
+        src.remove();
+    }
+
+    let state_cb = state.clone();
+    let src_id = glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
+        let (should_run, pos, thick, _hovered, menu_open, dragging, settings_open) = {
+            let st = state_cb.borrow();
+            // Poller активен для Autohide (slide-hide) и SmartOverlay
+            // (raise/lower поверх полноэкранных окон). AlwaysOnTop не нуждается
+            // в poller'е — окно постоянно сверху.
+            let auto_active = !st.layer_shell_ok
+                && matches!(
+                    st.config.hide_mode,
+                    HideMode::Autohide | HideMode::SmartOverlay
+                );
+            let thick = compute_total_thickness(&st).ceil() as i32;
+            (
+                auto_active,
+                st.config.position,
+                thick,
+                st.hovered,
+                st.menu_open,
+                st.active_drag.is_some(),
+                false,
+            )
+        };
+
+        if !should_run {
+            state_cb.borrow_mut().x11_poll_src = None;
+            return glib::ControlFlow::Break;
+        }
+
+        let (mode_now, _len_now, any_overlap) = {
+            let st = state_cb.borrow();
+            let cfg = effective_config(&st);
+            let frame = compute_frame(&cfg, &st.theme, None, 0.0, None);
+            let l = (frame.dock_length + (SIDE_MARGIN + ZOOM_LENGTH_PAD) * 2.0).ceil() as i32;
+            let ov = if matches!(st.config.hide_mode, HideMode::SmartOverlay) {
+                st.x11_ctx
+                    .as_ref()
+                    .map(|c| c.any_window_overlaps_dock(pos, l, thick))
+                    .unwrap_or(false)
+            } else {
+                true
+            };
+            (st.config.hide_mode, l, ov)
+        };
+
+        let pointer = {
+            let st = state_cb.borrow();
+            st.x11_ctx.as_ref().and_then(|c| c.query_pointer().ok())
+        };
+
+        // ── Защита от полноэкранных приложений (игры/Wine/видео) ──────
+        // Если активно полноэкранное окно и галочка включена — полностью
+        // подавляем show/raise: в играх мышь захвачена, выезжающий док
+        // перехватит ввод и испортит сессию. SmartOverlay принудительно
+        // опускается (raised=false), Autohide принудительно прячется.
+        let fullscreen_block = {
+            let st = state_cb.borrow();
+            st.config.suppress_in_fullscreen
+                && st.x11_ctx.as_ref().map(|c| c.is_fullscreen_active()).unwrap_or(false)
+        };
+        if fullscreen_block && state_cb.borrow().config.debug_logs {
+            eprintln!("planker x11 poll: SUPPRESSED (fullscreen app active)");
+        }
+
+        if let Some((px, py)) = pointer {
+            let anim_busy = state_cb.borrow().x11_anim_src.is_some();
+            let mon = x11::query_primary_monitor_rect();
+            // Прямоугольник дока при текущем reveal_offset — нужен, чтобы
+            // определить, находится ли курсор над телом дока (а не только в
+            // узкой краевой зоне). Без этого показанный док перекрывает свою
+            // 10px зону активации, и poller не может понять, что мышь над ним.
+            let dock_len = (|| {
+                let st = state_cb.borrow();
+                let cfg = effective_config(&st);
+                let frame = compute_frame(&cfg, &st.theme, None, 0.0, None);
+                Some((frame.dock_length + (SIDE_MARGIN + ZOOM_LENGTH_PAD) * 2.0).ceil() as i32)
+            })()
+            .unwrap_or(mon.width);
+            let reveal = state_cb.borrow().x11_ctx.as_ref().map(|c| c.reveal_offset).unwrap_or(thick);
+            let (dx, dy) = x11::compute_edge_position(pos, mon, dock_len, thick, reveal);
+            let in_zone = x11::cursor_in_activation_zone(px, py, pos, mon, 10);
+            let over_dock = x11::cursor_over_dock(
+                px,
+                py,
+                pos,
+                mon,
+                (dx, dy, dock_len, thick),
+                thick,
+                10,
+            );
+            let smart_stays_visible = matches!(mode_now, HideMode::SmartOverlay) && !any_overlap;
+            // over_dock заменяет нестабильный in_zone+hovered: держим видимость,
+            // пока курсор физически над доком или краевой зоной показа.
+            // fullscreen_block глушит все триггеры показа (игры/видео).
+            let keep_visible = !fullscreen_block
+                && (smart_stays_visible || over_dock || menu_open || dragging || settings_open);
+
+            if state_cb.borrow().config.debug_logs {
+                eprintln!(
+                    "planker x11 poll: ptr=({px},{py}) mon=({},{},{},{}) pos={:?} thick={thick} \
+                     dock_rect=({dx},{dy},{dock_len},{thick}) reveal={reveal} anim_busy={anim_busy} \
+                     in_zone={in_zone} over_dock={over_dock} smart_stays={smart_stays_visible} \
+                     keep_visible={keep_visible} mode={:?} overlap={any_overlap}",
+                    mon.x, mon.y, mon.width, mon.height, pos, mode_now
+                );
+            }
+
+            // ── SmartOverlay: raise/lower вместо slide-анимации ──────────
+            // Док ПОСТОЯННО стоит на краю (reveal_offset=0). Когда курсор в
+            // краевой зоне / над доком / открыто меню — поднимаем окно поверх
+            // полноэкранных (DOCK+ABOVE). Когда курсор ушёл и нет
+            // взаимодействий — опускаем (TOOLBAR), окна снова перекрывают док.
+            // Это эквивалент Wayland-переключения Layer::Overlay ↔ Layer::Bottom.
+            if matches!(mode_now, HideMode::SmartOverlay) {
+                let should_raise = !fullscreen_block
+                    && (in_zone || over_dock || menu_open || dragging || settings_open);
+                let prev_raised = state_cb.borrow().x11_ctx.as_ref().map(|c| c.raised).unwrap_or(false);
+                if should_raise != prev_raised {
+                    if state_cb.borrow().config.debug_logs {
+                        eprintln!(
+                            "planker x11 SMARTOVERLAY: raise {prev_raised} -> {should_raise}"
+                        );
+                    }
+                    let mut st = state_cb.borrow_mut();
+                    if let Some(ctx) = st.x11_ctx.as_mut() {
+                        ctx.raised = should_raise;
+                        let _ = ctx.configure_dock_window_hints(should_raise);
+                        // reveal_offset всегда 0 в SmartOverlay — гарантируем.
+                        ctx.reveal_offset = 0;
+                        ctx.hide_state = x11::X11HideState::Visible;
+                    }
+                }
+            }
+            // ── Autohide: slide-анимация (исходная логика) ───────────────
+            else if keep_visible {
+                if let Some(delay_src) = state_cb.borrow_mut().x11_hide_delay_src.take() {
+                    delay_src.remove();
+                }
+                if !anim_busy {
+                    let need_show = state_cb
+                        .borrow()
+                        .x11_ctx
+                        .as_ref()
+                        .map(|c| c.reveal_offset > 0)
+                        .unwrap_or(false);
+                    if need_show {
+                        x11_animate_reveal(&state_cb, 0, true);
+                    }
+                }
+            } else {
+                let already_scheduled = state_cb.borrow().x11_hide_delay_src.is_some();
+                let is_visible_or_anim = state_cb
+                    .borrow()
+                    .x11_ctx
+                    .as_ref()
+                    .map(|c| c.reveal_offset < thick)
+                    .unwrap_or(false);
+
+                if !already_scheduled && !anim_busy && is_visible_or_anim {
+                    if state_cb.borrow().config.debug_logs {
+                        eprintln!("planker x11 poll: SCHEDULING HIDE in 550ms (cursor left dock)");
+                    }
+                    let st_delay = state_cb.clone();
+                    let delay_id = glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(550),
+                        move || {
+                            st_delay.borrow_mut().x11_hide_delay_src = None;
+                            let still_should_hide = {
+                                let st = st_delay.borrow();
+                                let cfg = effective_config(&st);
+                                let frame = compute_frame(&cfg, &st.theme, None, 0.0, None);
+                                let l = (frame.dock_length + (SIDE_MARGIN + ZOOM_LENGTH_PAD) * 2.0).ceil() as i32;
+                                let t = compute_total_thickness(&st).ceil() as i32;
+                                let ov = if matches!(st.config.hide_mode, HideMode::SmartOverlay) {
+                                    st.x11_ctx
+                                        .as_ref()
+                                        .map(|c| c.any_window_overlaps_dock(st.config.position, l, t))
+                                        .unwrap_or(false)
+                                } else {
+                                    true
+                                };
+                                let mon = x11::query_primary_monitor_rect();
+                                let reveal = st.x11_ctx.as_ref().map(|c| c.reveal_offset).unwrap_or(t);
+                                let (dx, dy) = x11::compute_edge_position(st.config.position, mon, l, t, reveal);
+                                let over_dock = st
+                                    .x11_ctx
+                                    .as_ref()
+                                    .and_then(|c| c.query_pointer().ok())
+                                    .map(|(x, y)| {
+                                        x11::cursor_over_dock(
+                                            x,
+                                            y,
+                                            st.config.position,
+                                            mon,
+                                            (dx, dy, l, t),
+                                            t,
+                                            10,
+                                        )
+                                    })
+                                    .unwrap_or(false);
+                                let smart_vis = matches!(st.config.hide_mode, HideMode::SmartOverlay) && !ov;
+                                // Скрываем, только если курсор НЕ над доком и нет
+                                // активных взаимодействий. hovered здесь не учавствует
+                                // намеренно: он нестабилен на X11 (сбрасывается
+                                // safety-таймером), и именно он вызывал дребезг.
+                                let hide = !(smart_vis || over_dock || st.menu_open || st.active_drag.is_some());
+                                if st.config.debug_logs {
+                                    let (cx, cy) = st
+                                        .x11_ctx
+                                        .as_ref()
+                                        .and_then(|c| c.query_pointer().ok())
+                                        .unwrap_or((-1, -1));
+                                    eprintln!(
+                                        "planker x11 HIDE-CHECK (550ms): ptr=({cx},{cy}) \
+                                         over_dock={over_dock} smart_vis={smart_vis} \
+                                         reveal={} hide={hide}",
+                                        st.x11_ctx.as_ref().map(|c| c.reveal_offset).unwrap_or(-1)
+                                    );
+                                }
+                                hide
+                            };
+                            if still_should_hide {
+                                let t = compute_total_thickness(&st_delay.borrow()).ceil() as i32;
+                                x11_animate_reveal(&st_delay, t, false);
+                            }
+                        },
+                    );
+                    state_cb.borrow_mut().x11_hide_delay_src = Some(delay_id);
+                }
+            }
+        }
+
+        glib::ControlFlow::Continue
+    });
+
+    state.borrow_mut().x11_poll_src = Some(src_id);
+}

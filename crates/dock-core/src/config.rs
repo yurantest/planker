@@ -53,6 +53,16 @@ pub struct DockConfig {
     /// высоту панели на строку текста.
     #[serde(default)]
     pub show_app_names: bool,
+    /// Включать диагностический вывод и запись debug.log. По умолчанию выключено.
+    #[serde(default)]
+    pub debug_logs: bool,
+    /// Не вылезать доком, когда активно полноэкранное приложение (игра в
+    /// Wine/Proton, полноэкранное видео, браузер в fullscreen). Полноэкранное
+    /// окно захватывает весь монитор, и выезжающий док мешает / перехватывает
+    /// мышь. По умолчанию вкл. — стандартное поведение десктопных панелей
+    /// (KDE/GNOME тоже не показывают панель в fullscreen).
+    #[serde(default = "default_suppress_in_fullscreen")]
+    pub suppress_in_fullscreen: bool,
     #[serde(default = "default_items")]
     pub items: Vec<DockItem>,
 }
@@ -74,6 +84,10 @@ fn default_theme_name() -> String {
 }
 
 fn default_show_tray_as_running() -> bool {
+    true
+}
+
+fn default_suppress_in_fullscreen() -> bool {
     true
 }
 
@@ -105,6 +119,8 @@ impl Default for DockConfig {
             show_battery: false,
             language: default_language(),
             show_app_names: false,
+            debug_logs: false,
+            suppress_in_fullscreen: default_suppress_in_fullscreen(),
             default_folder_view: FolderViewMode::default(),
             items: default_items(),
         }

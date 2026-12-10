@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct RgbaColor {
@@ -217,22 +218,22 @@ fn parse_rgba(val: &str) -> Option<RgbaColor> {
 
 pub fn discover_themes() -> Vec<String> {
     let mut names = vec!["Default".to_string()];
+    let mut dirs = vec![
+        user_themes_dir(),
+        PathBuf::from("/usr/share/plank/themes"),
+        PathBuf::from("/usr/share/planker/themes"),
+    ];
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        for dir in [
-            home.join(".local/share/plank/themes"),
-            // Папка planker — с учётом XDG_DATA_HOME (создаётся при первом
-            // запуске через ensure_user_themes_dir).
-            user_themes_dir(),
-            PathBuf::from("/usr/share/plank/themes"),
-            PathBuf::from("/usr/share/planker/themes"),
-        ] {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    if entry.path().is_dir() {
-                        if let Some(n) = entry.file_name().to_str() {
-                            if !names.iter().any(|existing| existing == n) {
-                                names.push(n.to_string());
-                            }
+        dirs.insert(0, home.join(".local/share/plank/themes"));
+    }
+    for dir in dirs {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join("dock.theme").is_file() {
+                    if let Some(n) = entry.file_name().to_str() {
+                        if !names.iter().any(|existing| existing.eq_ignore_ascii_case(n)) {
+                            names.push(n.to_string());
                         }
                     }
                 }
@@ -246,22 +247,34 @@ pub fn resolve_theme_file(theme_name: &str) -> Option<PathBuf> {
     if theme_name.eq_ignore_ascii_case("default") {
         return None;
     }
+    let mut dirs = vec![
+        user_themes_dir(),
+        PathBuf::from("/usr/share/plank/themes"),
+        PathBuf::from("/usr/share/planker/themes"),
+    ];
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        for candidate in [
-            home.join(".local/share/plank/themes")
-                .join(theme_name)
-                .join("dock.theme"),
-            // Папка planker — с учётом XDG_DATA_HOME.
-            user_themes_dir().join(theme_name).join("dock.theme"),
-            PathBuf::from("/usr/share/plank/themes")
-                .join(theme_name)
-                .join("dock.theme"),
-            PathBuf::from("/usr/share/planker/themes")
-                .join(theme_name)
-                .join("dock.theme"),
-        ] {
-            if candidate.exists() {
-                return Some(candidate);
+        dirs.insert(0, home.join(".local/share/plank/themes"));
+    }
+    for dir in &dirs {
+        let exact = dir.join(theme_name).join("dock.theme");
+        if exact.is_file() {
+            return Some(exact);
+        }
+    }
+    for dir in &dirs {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    if let Some(n) = entry.file_name().to_str() {
+                        if n.eq_ignore_ascii_case(theme_name) {
+                            let tf = p.join("dock.theme");
+                            if tf.is_file() {
+                                return Some(tf);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -514,4 +527,93 @@ GlowColor=250;204;21;80
 BadgeColor=250;204;21;255
 "),
     ]
+}
+
+/// Пытается определить имя текущей системной темы (например, `Nordic Dark`, `Breeze-Dark`, `Adwaita`)
+/// из переменных окружения, `gsettings` или конфигов GTK/XFCE/KDE.
+pub fn detect_system_theme_name() -> Option<String> {
+    for var in ["GTK_THEME", "PLANK_SYSTEM_THEME"] {
+        if let Ok(v) = env::var(var) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let base = trimmed.split(':').next().unwrap_or(trimmed).trim();
+                if !base.is_empty() {
+                    return Some(base.to_string());
+                }
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "gtk-theme"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_matches('\'')
+                .trim_matches('"')
+                .trim()
+                .to_string();
+            if !s.is_empty() && s != "default" {
+                return Some(s);
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("xfconf-query")
+        .args(["-c", "xsettings", "-p", "/Net/ThemeName"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+
+    if let Some(home) = env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        for gtk_cfg in [
+            home_path.join(".config/gtk-4.0/settings.ini"),
+            home_path.join(".config/gtk-3.0/settings.ini"),
+        ] {
+            if let Ok(content) = fs::read_to_string(&gtk_cfg) {
+                for line in content.lines() {
+                    let line = line.trim();
+                    if let Some(rest) = line.strip_prefix("gtk-theme-name") {
+                        let val = rest.trim_start_matches([' ', '=']).trim().trim_matches('"');
+                        if !val.is_empty() {
+                            return Some(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let kdeglobals = home_path.join(".config/kdeglobals");
+        if let Ok(content) = fs::read_to_string(&kdeglobals) {
+            for line in content.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("LookAndFeelPackage=") {
+                    let val = rest.trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+                if let Some(rest) = line.strip_prefix("Name=") {
+                    let val = rest.trim();
+                    if !val.is_empty()
+                        && (val.to_ascii_lowercase().contains("nordic")
+                            || val.to_ascii_lowercase().contains("breeze"))
+                    {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }

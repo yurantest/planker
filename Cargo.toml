@@ -4,5 +4,4 @@ members = [
     "crates/planker",
     "crates/dock-core",
     "crates/dock-backend-gtk",
-    "crates/dock-backend-qt",
 ]

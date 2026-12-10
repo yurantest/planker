@@ -10,7 +10,7 @@ echo "Готово: dist/planker"
 # Опциональная установка системных данных (.desktop + иконка):
 #   ./build.sh install        — в /usr (нужен sudo)
 #   ./build.sh install --user — в ~/.local/share (без sudo)
-if [ "${1:-}" = "install" ]; then
+if [ "${1:-}" = "install" ]; then--features dock-backend-gtk/x11
     PREFIX="/usr"
     [ "${2:-}" = "--user" ] && PREFIX="${HOME}/.local/share"
     install -Dm755 dist/planker "$PREFIX/bin/planker"

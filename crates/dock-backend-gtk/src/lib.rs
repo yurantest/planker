@@ -17,6 +17,7 @@ use gtk4::{
     TextDirection, Window,
 };
 mod x11;
+mod kwin_fullscreen;
 
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use std::cell::RefCell;
@@ -118,6 +119,8 @@ struct DockState {
     /// Только при true: Layer Bottom/Top, edge-trigger, Smart Overlay / Autohide.
     /// При false — режим безрамочного окна (X11 или Wayland без layer-shell).
     layer_shell_ok: bool,
+    /// Real fullscreen state reported by the embedded KWin adapter (Wayland).
+    kwin_fullscreen_active: bool,
     /// Активное подпрыгивание иконки при запуске: (id элемента, момент старта).
     launch_bounce: Option<(String, Instant)>,
     /// Индекс, перед которым нужно показать «щель» при внешнем дропе.
@@ -179,6 +182,7 @@ impl GtkDockBackend {
             tick_armed: false,
             is_wayland: false,
             layer_shell_ok: false,
+            kwin_fullscreen_active: false,
             launch_bounce: None,
             preview_insert_at: None,
             removing: None,
@@ -328,7 +332,10 @@ fn ensure_tick(
             needs_redraw = true;
         }
         if st.hovered {
-            st.last_pointer_motion = Instant::now();
+            // Не обновляем last_pointer_motion из animation tick:
+            // tick продолжает работать, пока hovered=true, и такое обновление
+            // делало safety-timeout бессмысленным. Время меняют только реальные
+            // события enter/motion/leave.
             if st.config.hide_mode == HideMode::SmartOverlay && !st.raised_over_windows {
                 st.raised_over_windows = true;
                 apply_layer_state(&dock_win_tick, &trig_win_tick, &st);
@@ -527,7 +534,14 @@ fn ensure_tick(
     });
 }
 
-/// Сессия Wayland по переменным окружения (не зависит от layer-shell).
+/// Определяет KDE Plasma по переменным окружения сессии.
+fn is_kde_session() -> bool {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase();
+    desktop.split(':').any(|part| part == "kde")
+        || std::env::var_os("KDE_FULL_SESSION").is_some()
+        || std::env::var_os("KDE_SESSION_VERSION").is_some()
+}
+
 fn session_is_wayland() -> bool {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         return true;
@@ -957,6 +971,60 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
     dock_window.set_child(Some(&area));
 
     apply_layer_state(&dock_window, &trigger_window, &state.borrow());
+
+    // KDE Wayland: встроенный адаптер KWin. JS-код находится в бинарнике,
+    // Planker сам загружает его через KWin D-Bus API и принимает только
+    // состояние настоящего fullscreen активного окна.
+    let kwin_guard_slot = Rc::new(RefCell::new(None));
+    if is_wayland && is_kde_session() {
+        let state_kwin = state.clone();
+        let dock_kwin = dock_window.clone();
+        let trigger_kwin = trigger_window.clone();
+        let area_kwin = area.clone();
+        match kwin_fullscreen::KWinFullscreenGuard::start(move |active| {
+            let popover_to_close = {
+                let mut st = state_kwin.borrow_mut();
+                st.kwin_fullscreen_active = active;
+                if active && st.config.suppress_in_fullscreen {
+                    st.hovered = false;
+                    st.target_pointer_along = None;
+                    st.smooth_pointer_along = None;
+                    st.raised_over_windows = false;
+                    st.menu_open = false;
+                }
+                debug_log(
+                    st.config.debug_logs,
+                    &format!("KWin fullscreen state changed: active={active}, suppress={}", st.config.suppress_in_fullscreen),
+                );
+                if active && st.config.suppress_in_fullscreen {
+                    st.folder_popover.clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(popover) = popover_to_close {
+                popover.popdown();
+            }
+            let st = state_kwin.borrow();
+            apply_layer_state(&dock_kwin, &trigger_kwin, &st);
+            drop(st);
+            ensure_tick(&area_kwin, &dock_kwin, &trigger_kwin, &state_kwin);
+            area_kwin.queue_draw();
+        }) {
+            Ok(guard) => {
+                eprintln!("planker: embedded KWin fullscreen adapter enabled");
+                *kwin_guard_slot.borrow_mut() = Some(guard);
+            }
+            Err(error) => {
+                eprintln!("planker: KWin fullscreen adapter unavailable: {error}");
+            }
+        }
+    }
+    let guard_on_shutdown = kwin_guard_slot.clone();
+    app.connect_shutdown(move |_| {
+        guard_on_shutdown.borrow_mut().take();
+    });
+
     update_window_and_area_size(&dock_window, &trigger_window, &area, &trigger_area, &state.borrow());
 
     // Обработчик наведения: и на DrawingArea, и на само окно trigger.
@@ -968,6 +1036,9 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
         move || {
             {
                 let mut st = st_trig.borrow_mut();
+                if st.config.suppress_in_fullscreen && st.kwin_fullscreen_active {
+                    return;
+                }
                 debug_log(
                     st.config.debug_logs,
                     &format!(
@@ -1183,7 +1254,7 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
             ensure_tick(&ar_dl, &dw_dl, &tw_dl, &st_dl);
         });
     }
-    dock_window.add_controller(dock_motion);
+    dock_window.add_controller(dock_motion.clone());
 
     setup_external_drop(&dock_window, &trigger_window, &area, &trigger_area, state.clone());
     setup_item_drag_and_click(&dock_window, &trigger_window, &area, &trigger_area, state.clone());
@@ -1226,22 +1297,33 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
         let area_guard = area.clone();
         let dw_guard = dock_window.clone();
         let tw_guard = trigger_window.clone();
+        // Проверяем фактическое положение указателя относительно всего окна
+        // дока, а не только время последнего motion-события. На Wayland курсор
+        // может неподвижно стоять над панелью, и тогда motion-события не приходят.
+        let dock_motion_guard = dock_motion.clone();
         glib::timeout_add_local(Duration::from_millis(250), move || {
             const AUTOHIDE_GRACE_MS: u128 = 900;
             let mut armed_tick = false;
+            let pointer_over_dock = dock_motion_guard.contains_pointer();
             {
                 let mut st = st_guard.borrow_mut();
-                // На X11 (без layer-shell) видимость дока управляется polling'ом
-                // через cursor_over_dock, а не флагом hovered. Принудительный сброс
-                // hovered здесь вызывал дребезг: мышь неподвижна над выдвинутым
-                // доком, 900мс спустя флаг падал, и polling терял «над доком».
-                // Поэтому safety-таймер сброса hovered работает только на Wayland.
-                if st.layer_shell_ok
+                // Если указатель действительно находится над окном панели,
+                // удерживаем hover независимо от времени без движения мыши.
+                // Это не даёт safety-таймеру скрыть док прямо под курсором.
+                if st.layer_shell_ok && pointer_over_dock {
+                    if !st.hovered {
+                        st.hovered = true;
+                        armed_tick = true;
+                    }
+                } else if st.layer_shell_ok
                     && st.hovered
                     && st.active_drag.is_none()
                     && !st.menu_open
                     && st.last_pointer_motion.elapsed().as_millis() >= AUTOHIDE_GRACE_MS
                 {
+                    // На Wayland GTK иногда теряет leave при перехвате pointer
+                    // другим окном. Сбрасываем hover только если курсор уже
+                    // действительно покинул окно дока.
                     st.hovered = false;
                     st.target_pointer_along = None;
                     armed_tick = true;
@@ -1257,6 +1339,9 @@ fn build_ui(app: &Application, state: Rc<RefCell<DockState>>) {
 
     trigger_window.present();
     dock_window.present();
+    // present() maps both GTK surfaces; immediately re-apply the guard in
+    // case KWin reported an already-fullscreen active window during startup.
+    apply_layer_state(&dock_window, &trigger_window, &state.borrow());
     update_window_and_area_size(&dock_window, &trigger_window, &area, &trigger_area, &state.borrow());
     // X11 / no-layer-shell: после map выставляем размер и пытаемся прижать к краю.
     if !state.borrow().layer_shell_ok {
@@ -1303,7 +1388,28 @@ fn configure_anchors_for_position(win: &ApplicationWindow, pos: DockPosition) {
         win.set_anchor(edge, false);
         win.set_margin(edge, 0);
     }
-    win.set_anchor(position_to_edge(pos), true);
+    match pos {
+        DockPosition::Bottom => {
+            win.set_anchor(Edge::Bottom, true);
+            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Right, true);
+        }
+        DockPosition::Top => {
+            win.set_anchor(Edge::Top, true);
+            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Right, true);
+        }
+        DockPosition::Left => {
+            win.set_anchor(Edge::Left, true);
+            win.set_anchor(Edge::Top, true);
+            win.set_anchor(Edge::Bottom, true);
+        }
+        DockPosition::Right => {
+            win.set_anchor(Edge::Right, true);
+            win.set_anchor(Edge::Top, true);
+            win.set_anchor(Edge::Bottom, true);
+        }
+    }
     win.set_exclusive_zone(0);
 }
 
@@ -1806,12 +1912,46 @@ fn apply_layer_state(
     trigger_window: &ApplicationWindow,
     st: &DockState,
 ) {
+    // Полноэкранный режим — абсолютный запрет вызова панели: скрываем оба
+    // GTK surface, включая невидимую краевую область перехвата курсора.
+    // Максимизация сюда не попадает: KWin передаёт только Window.fullScreen.
+    if st.config.suppress_in_fullscreen && st.kwin_fullscreen_active {
+        if dock_window.is_visible() {
+            dock_window.set_visible(false);
+        }
+        if trigger_window.is_visible() {
+            trigger_window.set_visible(false);
+        }
+        return;
+    }
+    if !dock_window.is_visible() {
+        dock_window.set_visible(true);
+    }
+
     // Изоляция: layer-shell API вызываем ТОЛЬКО при layer_shell_ok.
     // На X11 / Wayland без протокола — док всегда видим, trigger скрыт.
     if !st.layer_shell_ok {
         trigger_window.set_visible(false);
         return;
     }
+
+    // Фиксируем боковые/поперечные margins в 0 перед сменой слоя, чтобы KWin
+    // не сохранял остаточный горизонтальный/вертикальный сдвиг при переходе на Overlay.
+    let active_edge = position_to_edge(st.config.position);
+    if st.config.position.is_vertical() {
+        dock_window.set_margin(Edge::Top, 0);
+        dock_window.set_margin(Edge::Bottom, 0);
+    } else {
+        dock_window.set_margin(Edge::Left, 0);
+        dock_window.set_margin(Edge::Right, 0);
+    }
+    let hide_px = if st.config.hide_mode == HideMode::Autohide {
+        -(st.hidden_offset * (st.config.icon_size + st.theme.padding + 6.0)) as i32
+    } else {
+        0
+    };
+    dock_window.set_margin(active_edge, hide_px);
+
     // По протоколу fullscreen обычно на слое Top. Чтобы док всплывал
     // поверх полноэкранных окон на KWin, raised → Overlay, не Top.
     let layer = match st.config.hide_mode {
@@ -1822,22 +1962,22 @@ fn apply_layer_state(
                 || st.hovered
                 || st.menu_open
                 || st.active_drag.is_some()
-            {
-                Layer::Overlay
-            } else {
-                Layer::Bottom
-            }
+                {
+                    Layer::Overlay
+                } else {
+                    Layer::Bottom
+                }
         }
     };
     debug_log(
         st.config.debug_logs,
         &format!(
             "apply_layer_state → {:?} (raised={}, hovered={}, menu={}, hide_mode={:?})",
-            layer,
-            st.raised_over_windows,
-            st.hovered,
-            st.menu_open,
-            st.config.hide_mode
+                 layer,
+                 st.raised_over_windows,
+                 st.hovered,
+                 st.menu_open,
+                 st.config.hide_mode
         ),
     );
     dock_window.set_layer(layer);
@@ -1846,8 +1986,12 @@ fn apply_layer_state(
         st.config.hide_mode,
         HideMode::SmartOverlay | HideMode::Autohide
     ) && !st.raised_over_windows
-        && !st.hovered;
-    trigger_window.set_visible(trigger_active);
+    && !st.hovered
+    && !st.menu_open
+    && st.active_drag.is_none();
+    if trigger_window.is_visible() != trigger_active {
+        trigger_window.set_visible(trigger_active);
+    }
     // Trigger на Overlay — иначе над fullscreen курсор не попадёт в полоску.
     if trigger_active {
         trigger_window.set_layer(Layer::Overlay);
@@ -1879,20 +2023,26 @@ fn update_window_and_area_size(
         .unwrap_or((len.max(1920), len.max(1080)));
 
     if st.config.position.is_vertical() {
+        area.set_halign(gtk4::Align::Fill);
+        area.set_valign(gtk4::Align::Center);
         area.set_content_width(thick);
         area.set_content_height(len);
         area.set_size_request(thick, len);
-        dock_window.set_default_size(thick, len);
+        let dock_len = if st.layer_shell_ok { mon_h } else { len };
+        dock_window.set_default_size(thick, dock_len);
         let trig_len = if st.layer_shell_ok { mon_h } else { len };
         trigger_area.set_content_width(TRIGGER_PX);
         trigger_area.set_content_height(trig_len);
         trigger_area.set_size_request(TRIGGER_PX, trig_len);
         trigger_window.set_default_size(TRIGGER_PX, trig_len);
     } else {
+        area.set_halign(gtk4::Align::Center);
+        area.set_valign(gtk4::Align::Fill);
         area.set_content_width(len);
         area.set_content_height(thick);
         area.set_size_request(len, thick);
-        dock_window.set_default_size(len, thick);
+        let dock_len = if st.layer_shell_ok { mon_w } else { len };
+        dock_window.set_default_size(dock_len, thick);
         let trig_len = if st.layer_shell_ok { mon_w } else { len };
         trigger_area.set_content_width(trig_len);
         trigger_area.set_content_height(TRIGGER_PX);
@@ -2911,16 +3061,19 @@ fn open_gtk_settings_window(
 
     // Защита от полноэкранных приложений (игры в Wine/Proton, видео, браузер).
     // Вкл. по умолчанию — док не вылезает и не перехватывает мышь, пока активно
-    // fullscreen-окно. Действует только на X11 (на Wayland poller не работает).
+    // fullscreen-окно. X11 использует EWMH, KDE Wayland — встроенный KWin-адаптер.
     let fullscreen_toggle = CheckButton::with_label(tr(TextKey::SuppressInFullscreen));
     fullscreen_toggle.set_active(state.borrow().config.suppress_in_fullscreen);
     fullscreen_toggle.set_tooltip_text(Some(tr(TextKey::SuppressInFullscreenTooltip)));
     {
         let st_c = state.clone();
+        let dock_c = dock_window.clone();
+        let trigger_c = trigger_window.clone();
         fullscreen_toggle.connect_toggled(move |cb| {
             let mut st = st_c.borrow_mut();
             st.config.suppress_in_fullscreen = cb.is_active();
             let _ = st.config.save(&st.config_path);
+            apply_layer_state(&dock_c, &trigger_c, &st);
         });
     }
     page_behavior.append(&fullscreen_toggle);

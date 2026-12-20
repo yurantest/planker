@@ -1,4 +1,5 @@
 use crate::{DockItem, FolderViewMode};
+use gio::prelude::*;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -931,6 +932,115 @@ fn window_match_keys(item: &DockItem) -> Vec<String> {
 
 /// Пытается найти и активировать уже открытое окно (в т.ч. свёрнутое).
 
+
+/// Нативная активация окна в KDE Plasma через KWin WindowsRunner (D-Bus).
+/// Не требует kdotool/qdbus/dbus-send: используем Gio D-Bus API напрямую.
+/// Match возвращает ID окна, Run(id, "") активирует его, включая minimized.
+fn kwin_activate_existing(keys: &[String]) -> bool {
+    let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .split(':')
+        .any(|part| part.contains("kde") || part.contains("plasma"))
+        || std::env::var_os("KDE_FULL_SESSION").is_some();
+    if !is_kde {
+        return false;
+    }
+
+    let connection = match gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) {
+        Ok(bus) => bus,
+        Err(err) => {
+            eprintln!("planker: KWin D-Bus unavailable: {err}");
+            return false;
+        }
+    };
+
+    for key in keys {
+        let query = (key.as_str(),).to_variant();
+        let reply = connection.call_sync(
+            Some("org.kde.KWin"),
+            "/WindowsRunner",
+            "org.kde.krunner1",
+            "Match",
+            Some(&query),
+            None,
+            gio::DBusCallFlags::NONE,
+            1200,
+            None::<&gio::Cancellable>,
+        );
+        let Ok(reply) = reply else { continue };
+
+        // call_sync() возвращает tuple, содержащий единственный out-параметр
+        // a(sssuda{sv}). Проверяем структуру до child_value(), чтобы неожиданный
+        // ответ D-Bus не мог вызвать panic внутри GTK callback.
+        if !reply.is_container() || reply.n_children() < 1 {
+            eprintln!("planker: KWin Match returned an unexpected D-Bus reply");
+            continue;
+        }
+        let matches = reply.child_value(0);
+        if !matches.is_container() {
+            eprintln!("planker: KWin Match result is not an array");
+            continue;
+        }
+
+        let mut best: Option<(String, f64)> = None;
+        for index in 0..matches.n_children() {
+            let entry = matches.child_value(index);
+            if !entry.is_container() || entry.n_children() < 5 {
+                continue;
+            }
+            let id = entry.child_value(0).str().unwrap_or_default().to_string();
+            let text = entry.child_value(1).str().unwrap_or_default().to_string();
+            let relevance = entry.child_value(4).get::<u32>().unwrap_or(0) as f64;
+            if id.is_empty() {
+                continue;
+            }
+            // Avoid activating a coincidental result returned by another runner.
+            let needle = key.to_lowercase();
+            if !text.to_lowercase().contains(&needle)
+                && !id.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            if best.as_ref().map(|(_, score)| relevance > *score).unwrap_or(true) {
+                best = Some((id, relevance));
+            }
+        }
+
+        if let Some((id, _)) = best {
+            let params = (id.as_str(), "").to_variant();
+            if connection.call_sync(
+                Some("org.kde.KWin"),
+                "/WindowsRunner",
+                "org.kde.krunner1",
+                "Run",
+                Some(&params),
+                None,
+                gio::DBusCallFlags::NONE,
+                1200,
+                None::<&gio::Cancellable>,
+            ).is_ok() {
+                eprintln!("planker: native KWin activated window for '{key}'");
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Временный переключатель для тестирования без изменения пользовательской
+/// конфигурации:
+/// auto (default) = встроенный KWin, затем внешние инструменты;
+/// native = только встроенный механизм;
+/// external = только прежние внешние инструменты.
+fn activation_mode() -> &'static str {
+    match std::env::var("PLANKER_WINDOW_ACTIVATION").as_deref() {
+        Ok("native") => "native",
+        Ok("external") => "external",
+        _ => "auto",
+    }
+}
+
 fn which_cmd(name: &str) -> bool {
     Command::new("sh")
         .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
@@ -945,7 +1055,15 @@ fn try_activate_existing(item: &DockItem) -> bool {
         return false;
     }
 
-    // --- KDE Plasma: kdotool (Wayland и X11) ---
+    let mode = activation_mode();
+    if mode != "external" && kwin_activate_existing(&keys) {
+        return true;
+    }
+    if mode == "native" {
+        return false;
+    }
+
+    // --- KDE Plasma: kdotool (Wayland и X11), резервный путь ---
     // kdotool search --class <class> → UUID, затем windowactivate
     if which_cmd("kdotool") {
         for k in &keys {
